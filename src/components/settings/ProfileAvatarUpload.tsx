@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getOwnAvatarUrl, uploadProfileAvatar, uploadProfileAvatarGif } from '../../lib/matrix'
+import { uploadProfileAvatar, uploadProfileAvatarGif } from '../../lib/matrix'
 import { ProfileAvatarCropModal, validateAvatarFile, validateGifAvatarFile } from './ProfileAvatarCropModal'
 
 type ProfileAvatarUploadProps = {
@@ -71,10 +71,11 @@ export function ProfileAvatarUpload({ disabled, onAvatarUpdated }: ProfileAvatar
     setUploading(true)
     setUploadError(null)
     try {
-      await uploadProfileAvatar(blob)
+      const { httpPreviewUrl } = await uploadProfileAvatar(blob)
       revokeGifPreview()
       closeCrop()
-      onAvatarUpdated(getOwnAvatarUrl())
+      // getOwnAvatarUrl() would read room member state, still stale until the next sync
+      onAvatarUpdated(httpPreviewUrl)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Échec de l’envoi au serveur'
       setUploadError(msg)
@@ -104,9 +105,9 @@ export function ProfileAvatarUpload({ disabled, onAvatarUpdated }: ProfileAvatar
     setUploadingGif(true)
     setUploadError(null)
     try {
-      await uploadProfileAvatarGif(file)
+      const { httpPreviewUrl } = await uploadProfileAvatarGif(file)
       setGifPreviewFromFile(file)
-      onAvatarUpdated(getOwnAvatarUrl())
+      onAvatarUpdated(httpPreviewUrl)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Échec de l’envoi du GIF au serveur'
       setUploadError(msg)
