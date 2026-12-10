@@ -105,15 +105,17 @@ jobs:
 
       # Le manifeste n'est pas un binaire distribué : il peut être produit avec la toolchain du runner (la contrainte
       # glibc ne porte que sur l'AppImage, déjà construite et vérifiée ci-dessus). Uniquement sur tag.
+      # Les pré-versions `-staging` ne sont pas signées : la paire de clés ed25519 n'est pas encore posée.
+      # Un run rouge par pré-version masquait les vrais échecs (incident du 2026-11-25).
       - name: Chaîne Rust (manifeste uniquement, tag desktop-v*)
-        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        if: startsWith(github.ref, 'refs/tags/desktop-v') && !contains(github.ref_name, '-staging')
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
 
       # Manifeste signé : uniquement sur un tag, avec le secret. La clé n'est écrite que dans un fichier temporaire du runner.
       - name: Manifeste signé (tag desktop-v*)
-        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        if: startsWith(github.ref, 'refs/tags/desktop-v') && !contains(github.ref_name, '-staging')
         env:
           SIGNING_KEY: ${{ secrets.WAIFU_UPDATE_SIGNING_KEY }}
         run: |
