@@ -11,12 +11,14 @@ mod session;
 
 pub use connection::ConnectionState;
 pub use event::{
-    apply_edit, last_read_marker, merge_events, prepare_message, read_by_label, redact_event,
+    apply_edit, last_read_marker, Presence, merge_events, prepare_message, read_by_label, redact_event,
     typing_label, Applied, EventState, EventVm, FailedAction, MergeOutcome, SendFailure,
-    TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle, REDACTED_PLACEHOLDER,
+    remember_recent_emoji, ReactionVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
+    MAX_RECENT_EMOJIS, QUICK_EMOJIS, REDACTED_PLACEHOLDER,
     TYPING_IDLE_MS, TYPING_RESEND_MS, UNDECRYPTABLE_PLACEHOLDER,
 };
 pub use media::{
+    avatar_key,
     fit_within, format_size, media_display, sniff_image_format, too_large_message, ImageKind,
     MediaDisplay, MediaKind, MediaLoad, MediaPayload, MediaStatus, MediaVm, MAX_INLINE_IMAGE_BYTES,
     MAX_UPLOAD_BYTES, MEDIA_UNAVAILABLE, THUMBNAIL_SIDE, TOO_LARGE_PREFIX,

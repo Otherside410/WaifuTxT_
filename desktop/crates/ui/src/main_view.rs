@@ -8,27 +8,37 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use domain::{
+    avatar_key, Presence,
     last_read_marker, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
-    typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
-    KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, RecoveryKey, RoomId,
+    remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
+    KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
     RoomKind, RoomVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
-    THUMBNAIL_SIDE, TYPING_IDLE_MS,
+    QUICK_EMOJIS, THUMBNAIL_SIDE, TYPING_IDLE_MS,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::demo;
+use crate::grouping::{actions_visible_at_rest, avatar_slot, send_enabled, starts_group, status_suffix};
 use crate::modal::ModalState;
 use crate::theme_gpui::Palette;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 /// Hauteur **constante** d'une ligne de message : prérequis de la virtualisation (`uniform_list`).
-pub const EVENT_ROW_HEIGHT: f32 = 52.0;
-/// Largeur réservée aux boutons Modifier / Supprimer, à droite de chaque ligne.
-const ACTIONS_COLUMN_WIDTH: f32 = 150.0;
+pub const EVENT_ROW_HEIGHT: f32 = 48.0;
+/// Avatar de l'en-tête de groupe.
+const AVATAR_SIZE: f32 = 32.0;
+/// Diamètre de la pastille de présence (hors anneau de 1 px).
+const PRESENCE_DOT: f32 = 8.0;
+/// Échelle typographique de la timeline : corps 13 px, métadonnées 11 px.
+const BODY_TEXT_SIZE: f32 = 13.0;
+const META_TEXT_SIZE: f32 = 11.0;
+/// Bande de légende de la visionneuse, sous l'image.
+const VIEWER_CAPTION_HEIGHT: f32 = 20.0;
 /// On demande une page plus ancienne quand la vue est à moins de N lignes du haut de la liste.
 const PAGINATE_THRESHOLD_ROWS: f32 = 5.0;
 /// Sous ce nombre de lignes chargées, la liste ne remplit peut-être pas la fenêtre : on pagine d'office.
@@ -37,7 +47,39 @@ const FILL_ROWS: usize = 20;
 const BANNER_HEIGHT: f32 = 24.0;
 /// Délai avant la confirmation simulée d'un envoi en mode démonstration.
 const DEMO_CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
-const COMPOSER_PLACEHOLDER: &str = "Écrire un message… (Entrée : envoyer, Maj+Entrée : saut de ligne)";
+/// Pastille de réaction : hauteur fixe, glissée sous le corps du message dans les 48 px de la ligne.
+/// Largeur du sélecteur : huit cellules de 28 px et le remplissage.
+const PICKER_WIDTH: f32 = 8.0 * 28.0 + 16.0;
+const REACTION_CHIP_HEIGHT: f32 = 18.0;
+/// Hauteur et interligne des deux lignes de texte d'un message **qui porte des réactions** (13 px de corps) :
+/// 15 + 15 + 18 (pastilles) = 48 px, quelle que soit la police. Sans réaction, rien n'est touché.
+const REACTION_TEXT_LINE_HEIGHT: f32 = 15.0;
+/// Un clic sur « Réagir » moins de ce délai après la fermeture du sélecteur par un clic extérieur n'ouvre rien : le
+/// même geste a déjà fermé le panneau (le bouton se comporte alors en bascule).
+const PICKER_REOPEN_GUARD: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Écart maximal entre le clic qui a fermé le sélecteur et celui reçu par le bouton pour y voir un seul geste.
+const PICKER_SAME_GESTURE: f32 = 24.0;
+const COMPOSER_PLACEHOLDER: &str = "Écrire un message…";
+/// Aide clavier, affichée en 11 px sous le champ (elle ne tient plus dans le placeholder).
+const COMPOSER_HINT: &str = "Entrée : envoyer · Maj+Entrée : saut de ligne";
+
+/// En-tête d'une ligne de message : ouvre-t-elle un groupe, et la photo de l'expéditeur si ses octets sont en cache.
+struct RowHead {
+    starts_group: bool,
+    avatar: Option<Arc<Image>>,
+    /// Présence de l'expéditeur : pastille sur l'avatar sauf si `Unknown`.
+    presence: Presence,
+    /// Réactions du message (table latérale), vide : aucune rangée.
+    reactions: Vec<ReactionVm>,
+    /// Le sélecteur d'émojis de ce message est ouvert, avec les récents de la session et le focus du panneau.
+    picker: Option<PickerRender>,
+}
+
+/// Ce qu'il faut pour dessiner le sélecteur rapide d'un message.
+struct PickerRender {
+    recent: Vec<String>,
+    focus: FocusHandle,
+}
 
 /// Ce que la liste de salons affiche.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +132,8 @@ pub enum MainEvent {
     Typing { room: RoomId, typing: bool },
     /// Envoyer le fichier `path` en pièce jointe (lu et envoyé côté Tokio, jamais par l'UI).
     SendAttachment { room: RoomId, path: String },
+    /// Ajouter ou retirer ma réaction `key` sur le message `event_id` (le SDK décide selon l'état courant).
+    ToggleReaction { room: RoomId, event_id: EventId, key: String },
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -121,8 +165,10 @@ pub fn classify_pick<E1, E2>(
 struct MediaRender {
     display: MediaDisplay,
     image: Option<Arc<Image>>,
-    /// Taille de l'image dans la boîte de vignette, ratio conservé.
-    thumb: (u32, u32),
+    /// Clé du média (identifie l'image à agrandir).
+    key: String,
+    /// Nom de fichier, pour le libellé de la visionneuse.
+    filename: String,
     /// Texte court de la carte d'un fichier (extension en majuscules).
     card_label: String,
     /// Libellé d'accessibilité : type, nom, état.
@@ -146,14 +192,44 @@ impl MediaRender {
         Self {
             display,
             image: images.get(&media.key).cloned(),
-            thumb: media.thumbnail_size(THUMBNAIL_SIDE),
+            key: media.key.clone(),
+            filename: media.filename.clone(),
             card_label,
             aria,
         }
     }
 }
 
+/// Couleur de la pastille ; `None` pour `Unknown` (aucun élément dessiné).
+fn presence_color(presence: Presence, p: &Palette) -> Option<Hsla> {
+    match presence {
+        Presence::Online => Some(p.presence_online),
+        Presence::Unavailable => Some(p.presence_away),
+        Presence::Offline => Some(p.presence_offline),
+        Presence::Unknown => None,
+    }
+}
+
+/// Gestionnaire de clic d'une vignette décodée.
+type OpenViewer = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Image agrandie dans la visionneuse : clé dans `images` et nom affiché.
+struct ViewerState {
+    key: String,
+    title: String,
+}
+
+impl MediaRender {
+    /// Seule une image **décodée** s'agrandit : ni chargement, ni échec, ni fichier, ni envoi en cours.
+    fn viewable(&self) -> bool {
+        matches!(self.display, MediaDisplay::Thumbnail) && self.image.is_some()
+    }
+}
+
 pub struct MainView {
+    /// Visionneuse plein écran ouverte (`None` : fermée) et son focus, pris à l'ouverture pour que Échap la ferme.
+    viewer: Option<ViewerState>,
+    viewer_focus: FocusHandle,
     user_label: String,
     rooms: RoomsState,
     /// Liaison avec le serveur : bandeau « connexion » / « hors ligne » tant que ce n'est pas `Online`.
@@ -199,6 +275,13 @@ pub struct MainView {
     demo_hold_pending: bool,
     /// Mode `--demo-ui` : aucune connexion, la saisie de clé n'est jamais transmise.
     demo: bool,
+    /// Message dont le sélecteur d'émojis est ouvert, et son focus (pris à l'ouverture pour que Échap le ferme).
+    reaction_picker: Option<EventId>,
+    picker_focus: FocusHandle,
+    /// Dernière fermeture par clic extérieur (message, instant, position du clic), voir [`PICKER_REOPEN_GUARD`].
+    picker_dismissed: Option<(EventId, std::time::Instant, Point<Pixels>)>,
+    /// Émojis récents de la session, le plus récent en tête (rien n'est persisté).
+    recent_emojis: Vec<String>,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -239,6 +322,8 @@ impl MainView {
             list_seen_prev: px(0.0),
             list_verifying: false,
             list_pinned: true,
+            viewer: None,
+            viewer_focus: cx.focus_handle(),
             keys: KeyStatus::Unknown,
             modal: ModalState::default(),
             key_input,
@@ -255,6 +340,10 @@ impl MainView {
             demo_sent: 0,
             demo_hold_pending: false,
             demo: false,
+            reaction_picker: None,
+            picker_focus: cx.focus_handle(),
+            picker_dismissed: None,
+            recent_emojis: Vec::new(),
         }
     }
 
@@ -361,6 +450,26 @@ impl MainView {
         let mut view = Self::demo(window, cx);
         view.modal.close();
         view.start_timeline(RoomId::from(demo::ROOM_ID), cx);
+        // Photo d'Alice fournie en mémoire (aucun téléchargement).
+        let (key, payload) = demo::demo_avatar_payload();
+        view.apply_timeline(TimelineUpdate::Media { room: RoomId::from(demo::ROOM_ID), key, payload }, cx);
+        // Démonstration : un message avec trois réactions dont une de moi (n°196) et le n°198 avec une seule.
+        let reactions = |key: &str, senders: &[&str]| ReactionVm {
+            key: key.to_owned(),
+            count: senders.len(),
+            reacted_by_me: senders.contains(&"moi"),
+            senders: senders.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        view.timeline.apply(TimelineUpdate::Reactions {
+            room: RoomId::from(demo::ROOM_ID),
+            reactions: vec![
+                (
+                    EventId::from("$demo-ev-0196"),
+                    vec![reactions("👍", &["alice", "bob", "moi"]), reactions("🎉", &["alice"]), reactions("❤️", &["bob", "alice"])],
+                ),
+                (EventId::from("$demo-ev-0198"), vec![reactions("😂", &["bob"])]),
+            ],
+        });
         // Démonstration : un autre membre est en train d'écrire.
         view.timeline.apply(TimelineUpdate::Typing {
             room: RoomId::from(demo::ROOM_ID),
@@ -394,6 +503,43 @@ impl MainView {
             view.apply_timeline(TimelineUpdate::Media { room: room.clone(), key, payload }, cx);
         }
         view
+    }
+
+    /// Démonstration de la visionneuse : comme [`MainView::demo_media`], avec la première image déjà agrandie.
+    pub fn demo_viewer(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_media(window, cx);
+        if let Some(key) = demo::media_events().1.into_iter().map(|(key, _)| key).next() {
+            view.open_viewer(key, "paysage.bmp".to_owned(), window, cx);
+        }
+        view
+    }
+
+    /// Démonstration de la présence : `--demo-timeline` avec les trois états (Alice en ligne, Bob absent, moi hors
+    /// ligne), injectés en mémoire comme le ferait `SyncUpdate::Presence` ; sans ce drapeau, aucune pastille.
+    pub fn demo_presence(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        view.apply_presence(demo::DEMO_ALICE, Presence::Online, cx);
+        view.apply_presence(demo::DEMO_BOB, Presence::Unavailable, cx);
+        view.apply_presence(demo::DEMO_ME, Presence::Offline, cx);
+        view
+    }
+
+    /// Démonstration du sélecteur : `--demo-timeline` avec deux récents et le sélecteur ouvert sur le dernier message.
+    pub fn demo_picker(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        remember_recent_emoji(&mut view.recent_emojis, QUICK_EMOJIS[6]);
+        remember_recent_emoji(&mut view.recent_emojis, QUICK_EMOJIS[2]);
+        view.reaction_picker = view.timeline.events().last().and_then(|event| event.event_id.clone());
+        view.selected_event = view.timeline.events().last().map(|event| event.id.clone());
+        window.focus(&view.picker_focus, cx);
+        view
+    }
+
+    /// Présence d'un seul utilisateur : ne redessine que si elle a changé (pas de rechargement de la timeline).
+    pub fn apply_presence(&mut self, user_id: &str, state: Presence, cx: &mut Context<Self>) {
+        if self.timeline.set_presence(user_id, state) {
+            cx.notify();
+        }
     }
 
     pub fn selected(&self) -> Option<&RoomId> {
@@ -435,6 +581,7 @@ impl MainView {
         // On quitte le salon : plus de modification ni de suppression en attente, plus de « j'écris ».
         self.editing = None;
         self.pending_delete = None;
+        self.reaction_picker = None;
         self.stop_typing(cx);
         self.timeline.select(id.clone());
         self.scroll = UniformListScrollHandle::new();
@@ -672,6 +819,8 @@ impl MainView {
     /// Un changement de texte : au plus une notice « j'écris » par fenêtre de temps (voir
     /// [`TypingThrottle`]), et un arrêt automatique après inactivité.
     fn on_composer_changed(&mut self, cx: &mut Context<Self>) {
+        // Le bouton « Envoyer » dépend du contenu : on redessine à chaque changement.
+        cx.notify();
         let Some(room) = self.timeline.room().cloned() else {
             return;
         };
@@ -802,6 +951,49 @@ impl MainView {
         cx.notify();
     }
 
+    /// Ouvre (ou ferme) le sélecteur d'émojis du message `event_id` ; le focus passe au panneau pour que Échap le ferme.
+    fn toggle_picker(&mut self, event_id: EventId, click: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Même geste que le clic extérieur qui vient de fermer ce sélecteur : le bouton se comporte en bascule.
+        let near = |a: Point<Pixels>, b: Point<Pixels>| {
+            f32::from((a.x - b.x).abs()) <= PICKER_SAME_GESTURE && f32::from((a.y - b.y).abs()) <= PICKER_SAME_GESTURE
+        };
+        let recently_dismissed = matches!(
+            (&self.picker_dismissed, click.mouse_position()),
+            (Some((id, at, down)), Some(up)) if *id == event_id && at.elapsed() < PICKER_REOPEN_GUARD && near(*down, up)
+        );
+        self.picker_dismissed = None;
+        if self.reaction_picker.as_ref() == Some(&event_id) || recently_dismissed {
+            self.reaction_picker = None;
+        } else {
+            self.reaction_picker = Some(event_id);
+            window.focus(&self.picker_focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.reaction_picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Réaction `key` (ajout ou retrait, décidé par le SDK) sur `event_id` : le sélecteur se ferme, l'émoji passe en
+    /// tête des récents, puis commande vers le pont (ou bascule locale en démonstration). Aucun appel réseau ici.
+    fn react(&mut self, event_id: EventId, key: String, cx: &mut Context<Self>) {
+        let Some(room) = self.timeline.room().cloned() else {
+            return;
+        };
+        self.timeline.clear_send_failure();
+        self.reaction_picker = None;
+        remember_recent_emoji(&mut self.recent_emojis, &key);
+        if self.demo {
+            self.timeline.toggle_reaction_local(&event_id, &key, "moi");
+        } else {
+            cx.emit(MainEvent::ToggleReaction { room, event_id, key });
+        }
+        cx.notify();
+    }
+
     /// Nouvelle tentative après un échec : renvoie l'envoi, l'édition ou la suppression mémorisés.
     fn retry_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(room), Some(failure)) =
@@ -813,6 +1005,7 @@ impl MainView {
             FailedAction::Send => self.send_body(room, failure.text, window, cx),
             FailedAction::Edit(event_id) => self.edit_message(room, event_id, failure.text, window, cx),
             FailedAction::Delete(event_id) => self.redact(room, event_id, cx),
+            FailedAction::React(event_id, key) => self.react(event_id, key, cx),
             FailedAction::Attach(path) => {
                 self.timeline.clear_send_failure();
                 self.attach_path(std::path::PathBuf::from(path), cx);
@@ -894,6 +1087,8 @@ impl MainView {
             id: EventId::from(format!("$demo-attach-{}", self.demo_sent).as_str()),
             sender_name: "Moi (démo)".to_owned(),
             sender_initials: "MD".to_owned(),
+            sender_avatar: None,
+            sender_id: String::new(),
             timestamp_ms: last_ts + 60_000,
             time_label: String::new(),
             body: name,
@@ -940,6 +1135,8 @@ impl MainView {
             id: EventId::from(format!("$demo-local-{}", self.demo_sent).as_str()),
             sender_name: "Moi (démo)".to_owned(),
             sender_initials: "MD".to_owned(),
+            sender_avatar: None,
+            sender_id: String::new(),
             timestamp_ms: last_ts + 60_000,
             time_label: String::new(),
             body,
@@ -1089,25 +1286,59 @@ impl MainView {
                     .test_support()
                     .aria_label(label)
             }))
+            // Bloc de saisie arrondi : champ transparent, puis une barre (aide clavier à gauche, Joindre et Envoyer à droite).
             .child(
                 div()
+                    .id("composer-box")
                     .flex()
-                    .items_end()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_lg()
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .test_support()
+                    .aria_label("Bloc de saisie")
                     .child(
-                        div().flex_1().child(
-                            Textarea::new(&self.composer)
-                                .bg(p.field)
-                                .accessibility_id("composer-input")
-                                .disabled(!enabled)
-                                .aria_label("Message"),
-                        ),
+                        Textarea::new(&self.composer)
+                            .appearance(false)
+                            .accessibility_id("composer-input")
+                            .disabled(!enabled)
+                            .aria_label("Message"),
                     )
                     .child(
-                        Button::new("attach-button")
-                            .label("Joindre")
-                            .disabled(!enabled)
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachment(cx))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(META_TEXT_SIZE))
+                                    .text_color(p.text_secondary)
+                                    .child(COMPOSER_HINT),
+                            )
+                            .child(
+                                Button::new("attach-button")
+                                    .label("Joindre")
+                                    .small()
+                                    .disabled(!enabled)
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_attachment(cx))),
+                            )
+                            .child(
+                                // Même chemin que la touche Entrée : `submit_composer`, sans logique propre.
+                                Button::new("send-button")
+                                    .primary()
+                                    .label("Envoyer")
+                                    .small()
+                                    .disabled(!send_enabled(enabled, &self.composer.read(cx).value()))
+                                    .on_click(cx.listener(|this, _, window, cx| this.submit_composer(window, cx))),
+                            ),
                     ),
             )
             // Glisser-déposer d'un fichier sur la zone de saisie.
@@ -1225,17 +1456,36 @@ impl MainView {
 
     /// Contenu de la boîte de vignette d'un média : de taille **fixe** (`THUMBNAIL_SIDE`) quel que soit
     /// l'état, donc aucun saut de mise en page entre « chargement », image décodée et échec.
-    fn media_box(index: usize, media: &MediaRender, p: Palette) -> impl IntoElement {
+    fn media_box(index: usize, media: &MediaRender, p: Palette, open: Option<OpenViewer>) -> impl IntoElement {
         let side = px(THUMBNAIL_SIDE as f32);
-        let (inner_w, inner_h) = media.thumb;
         let glyph = |text: String| div().text_xs().text_color(p.text_secondary).child(text);
+        // Clic : ouvre la visionneuse ; le bouton enfoncé ne remonte pas, donc la ligne n'est pas sélectionnée.
+        let boxed = div()
+            .id(SharedString::from(format!("media-{index}")))
+            .size(side)
+            .flex_none()
+            .when_some(open, |this, open| {
+                this.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(open)
+            });
         let content: AnyElement = match (&media.display, &media.image) {
-            (MediaDisplay::Thumbnail, Some(image)) => div()
-                .w(px(inner_w as f32))
-                .h(px(inner_h as f32))
-                .overflow_hidden()
-                .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
-                .into_any_element(),
+            // L'image remplit la boîte (recadrage centré, ratio conservé) et porte elle-même l'arrondi : le
+            // recadrage rectangulaire d'`overflow_hidden` ne suit pas les coins.
+            (MediaDisplay::Thumbnail, Some(image)) => {
+                return boxed
+                    .child(
+                        img(image.clone())
+                            .id(SharedString::from(format!("media-image-{index}")))
+                            .size(side)
+                            .rounded_md()
+                            .object_fit(ObjectFit::Cover)
+                            .test_support()
+                            .aria_label(SharedString::from(media.aria.clone())),
+                    )
+                    .test_support()
+                    .aria_label(SharedString::from(media.aria.clone()));
+            }
             // Octets pas encore là (ou image refusée) : espace réservé de même taille.
             (MediaDisplay::Thumbnail | MediaDisplay::Loading, _) => glyph("…".to_owned()).into_any_element(),
             (MediaDisplay::Unavailable(_), _) => glyph("?".to_owned()).into_any_element(),
@@ -1247,10 +1497,7 @@ impl MainView {
                 div().text_xs().text_color(p.error).child("!").into_any_element()
             }
         };
-        div()
-            .id(SharedString::from(format!("media-{index}")))
-            .size(side)
-            .flex_none()
+        boxed
             .rounded_md()
             .overflow_hidden()
             .bg(p.border)
@@ -1262,15 +1509,183 @@ impl MainView {
             .aria_label(SharedString::from(media.aria.clone()))
     }
 
+    /// Ouvre la visionneuse sur une image décodée et prend le focus (pour que Échap la ferme).
+    fn open_viewer(&mut self, key: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer = Some(ViewerState { key, title });
+        window.focus(&self.viewer_focus, cx);
+        cx.notify();
+    }
+
+    fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Visionneuse plein écran : voile `p.background` à 90 %, image entière (`Contain`) ; Échap ou un clic hors
+    /// de l'image la ferme.
+    fn media_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = Palette::of(cx);
+        let viewer = self.viewer.as_ref()?;
+        let image = self.images.get(&viewer.key)?.clone();
+        let label = SharedString::from(format!("Visionneuse d'image : {}", viewer.title));
+        Some(
+            div()
+                .id("media-viewer")
+                .track_focus(&self.viewer_focus)
+                .absolute()
+                .size_full()
+                .bg(p.background.opacity(0.9))
+                .flex()
+                .flex_col()
+                .items_center()
+                .px_8()
+                .pt_8()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_viewer(cx);
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.close_viewer(cx)))
+                .child(
+                    // Un clic sur l'image ne ferme pas : on coupe la propagation du bouton enfoncé.
+                    div()
+                        .id("media-viewer-frame")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        // Cadre positionné + découpe : l'image, en absolu, prend la taille *résolue* du cadre
+                        // (en `size_full` d'un enfant flex, la hauteur en % restait indéfinie et `Contain`
+                        // dimensionnait l'image sur la largeur seule : 9 px de peinture sous le cadre).
+                        .relative()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            img(image)
+                                .id("media-viewer-image")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .rounded_md()
+                                .object_fit(ObjectFit::Contain)
+                                .test_support()
+                                .aria_label(label.clone()),
+                        )
+                        .test_support()
+                        .aria_label("Cadre de l'image"),
+                )
+                .child(
+                    // Légende dans sa propre bande sous l'image (jamais posée dessus) : la zone image vaut
+                    // « fenêtre − bande », l'image reste entière (`Contain`).
+                    div()
+                        .id("media-viewer-caption")
+                        .w_full()
+                        .h(px(VIEWER_CAPTION_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(p.background.opacity(0.9))
+                        .text_size(px(META_TEXT_SIZE))
+                        .text_color(p.text_secondary)
+                        .child(format!("{} · Échap ou clic hors de l'image pour fermer", viewer.title))
+                        .test_support()
+                        .aria_label(SharedString::from(format!("Légende : {}", viewer.title))),
+                )
+                .test_support()
+                .aria_label(label)
+                .into_any_element(),
+        )
+    }
+
+    /// Sélecteur rapide ancré au bouton « Réagir » : récents de la session (8 max, le plus récent en tête) puis
+    /// grille fixe de 16 émojis. Échap, un clic extérieur ou un choix le ferme.
+    fn reaction_picker(
+        target: &Option<EventId>,
+        picker: PickerRender,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let PickerRender { recent, focus } = picker;
+        let cell = |id: String, emoji: &str, target: &Option<EventId>, cx: &mut Context<Self>| {
+            let (event_id, key) = (target.clone(), emoji.to_owned());
+            Button::new(SharedString::from(id))
+                .ghost()
+                .xsmall()
+                .label(emoji.to_owned())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(id) = event_id.clone() {
+                        this.react(id, key.clone(), cx);
+                    }
+                }))
+        };
+        let recents = (!recent.is_empty()).then(|| {
+            div()
+                .id("reaction-picker-recent")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child("Récents"))
+                .child(div().flex().flex_wrap().children(
+                    recent.iter().enumerate().map(|(n, emoji)| cell(format!("picker-recent-{n}"), emoji, target, cx)),
+                ))
+                .test_support()
+                .aria_label("Émojis récents")
+        });
+        div()
+            .absolute()
+            .top_full()
+            .right_0()
+            .child(deferred(
+                anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(
+                    div()
+                        .id("reaction-picker")
+                        .track_focus(&focus)
+                        .w(px(PICKER_WIDTH))
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_md()
+                        .occlude()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.close_picker(cx);
+                            }
+                        }))
+                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            if let Some(id) = this.reaction_picker.take() {
+                                this.picker_dismissed = Some((id, std::time::Instant::now(), event.position));
+                                cx.notify();
+                            }
+                        }))
+                        .children(recents)
+                        .child(div().flex().flex_wrap().children(
+                            QUICK_EMOJIS.iter().enumerate().map(|(n, emoji)| cell(format!("picker-emoji-{n}"), emoji, target, cx)),
+                        ))
+                        .test_support()
+                        .aria_label("Choisir une réaction"),
+                ),
+            ))
+    }
+
     fn event_row(
         index: usize,
         event: &EventVm,
         read_label: Option<String>,
         media: Option<MediaRender>,
         selected: bool,
+        head: RowHead,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
+        let RowHead { starts_group, avatar, presence, reactions, picker } = head;
+        let has_reactions = !reactions.is_empty();
         let undecryptable = event.state == EventState::Indechiffrable;
         let media_failed = matches!(
             media.as_ref().map(|m| &m.display),
@@ -1279,18 +1694,12 @@ impl MainView {
         let failed = event.state == EventState::EchecEnvoi || media_failed;
         let deleted = event.state == EventState::Supprime;
         let dim = event.state == EventState::Local || deleted;
-        let mut time_label = match event.state {
-            EventState::Local => "envoi…".to_owned(),
-            EventState::EchecEnvoi => "non envoyé".to_owned(),
-            _ => event.time_label.clone(),
+        // Libellés d'état : en en-tête avec l'heure, sinon (suite de groupe) à la suite du corps.
+        let status = status_suffix(event.state, event.edited, read_label.as_deref());
+        let time_label = match &status {
+            Some(status) => format!("{} · {status}", event.time_label),
+            None => event.time_label.clone(),
         };
-        if event.edited {
-            time_label.push_str(" · modifié");
-        }
-        if let Some(read) = &read_label {
-            time_label.push_str(" · ");
-            time_label.push_str(read);
-        }
         // Deuxième ligne : le texte, ou le résumé du média (nom · taille · dimensions · type).
         let body_text = match (&event.media, media.as_ref().map(|m| &m.display)) {
             (Some(m), Some(MediaDisplay::Unavailable(reason))) => format!("{reason} — {}", m.filename),
@@ -1302,40 +1711,154 @@ impl MainView {
             (Some(m), _) => m.summary(),
             (None, _) => event.body.clone(),
         };
-        let actions = event.can_edit_or_delete().then(|| {
-            let event_id = event.event_id.clone();
+        // « Réagir » : tout message confirmé et sain, le mien ou non ; modifier/supprimer : le mien seulement.
+        let actions = event.event_id.clone().filter(|_| event.state == EventState::Normal).map(|event_id| {
             let body = event.body.clone();
-            let (edit_id, delete_id) = (event_id.clone(), event_id);
+            let own = event.can_edit_or_delete();
+            let picker_open = picker.is_some();
+            let (edit_id, delete_id, react_id) = (event_id.clone(), event_id.clone(), event_id);
+            let react_button = Button::new(SharedString::from(format!("react-{index}")))
+                .label("Réagir")
+                .xsmall()
+                .on_click(cx.listener(move |this, click, window, cx| this.toggle_picker(react_id.clone(), click, window, cx)));
+            let panel = picker.map(|picker| {
+                Self::reaction_picker(&event.event_id, picker, p, cx)
+            });
             div()
+                .id(SharedString::from(format!("actions-{index}")))
+                .absolute()
+                .right_3()
+                .top_1()
                 .flex_none()
                 .flex()
                 .gap_1()
+                .p_1()
+                .rounded_md()
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                // Invisibles au repos, révélées au survol de la ligne ; le message sélectionné les garde
+                // visibles (accès sans souris : sélection puis Tab vers les boutons), de même tant que le
+                // sélecteur est ouvert (il est ancré à la barre).
+                .opacity(if picker_open || actions_visible_at_rest(selected, true) { 1.0 } else { 0.0 })
+                .group_hover("event-row", |style| style.opacity(1.0))
+                .test_support()
+                .aria_label("Actions du message")
+                .child(div().relative().child(react_button).children(panel))
                 // Un média n'a pas de texte à modifier : seule la suppression est proposée.
-                .children(event.media.is_none().then(|| {
+                .children((own && event.media.is_none()).then(|| {
                     Button::new(SharedString::from(format!("edit-{index}")))
                         .label("Modifier")
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(id) = edit_id.clone() {
-                                this.begin_edit(id, body.clone(), window, cx);
-                            }
+                            this.begin_edit(edit_id.clone(), body.clone(), window, cx);
                         }))
                 }))
-                .child(
+                .children(own.then(|| {
                     Button::new(SharedString::from(format!("delete-{index}")))
                         .label("Supprimer")
                         .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(id) = delete_id.clone() {
-                                this.ask_delete(id, cx);
-                            }
-                        })),
-                )
+                        .on_click(cx.listener(move |this, _, _, cx| this.ask_delete(delete_id.clone(), cx)))
+                }))
         });
         let row_id = event.id.clone();
         let media_aria = media.as_ref().map(|m| m.aria.clone());
+        let opacity = if dim { 0.6 } else { 1.0 };
+        let body_color = if undecryptable || failed { p.error } else { p.text_secondary };
+        let body = div()
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(BODY_TEXT_SIZE))
+            .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
+            .when(deleted, |row| row.italic())
+            .text_color(body_color)
+            .child(body_text.clone());
+        // Rangée de pastilles **sous** le corps : jamais à sa place, hauteur fixe, dans les 48 px de la ligne.
+        let chips = has_reactions.then(|| {
+            div()
+                .id(SharedString::from(format!("reactions-{index}")))
+                .w_full()
+                .h(px(REACTION_CHIP_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .overflow_hidden()
+                .test_support()
+                .aria_label("Réactions")
+                .children(reactions.iter().map(|reaction| {
+                    let (event_id, key) = (event.event_id.clone(), reaction.key.clone());
+                    let senders = SharedString::from(reaction.senders.join(", "));
+                    let mine = reaction.reacted_by_me;
+                    div()
+                        .id(SharedString::from(format!("reaction-{index}-{}", reaction.key)))
+                        .h(px(REACTION_CHIP_HEIGHT))
+                        .flex_none()
+                        .px(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .rounded(px(REACTION_CHIP_HEIGHT / 2.0))
+                        .border_1()
+                        .border_color(if mine { p.accent } else { p.border })
+                        .bg(if mine { p.accent.opacity(0.18) } else { p.panel })
+                        .hover(|style| style.bg(if mine { p.accent.opacity(0.28) } else { p.hover }))
+                        .text_size(px(META_TEXT_SIZE))
+                        .text_color(if mine { p.text } else { p.text_secondary })
+                        .cursor_pointer()
+                        .child(reaction.key.clone())
+                        .child(reaction.count.to_string())
+                        .tooltip(move |window, cx| Tooltip::new(senders.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(id) = event_id.clone() {
+                                this.react(id, key.clone(), cx);
+                            }
+                        }))
+                        .test_support()
+                        .aria_label(SharedString::from(reaction.aria_label()))
+                }))
+        });
+        let text_column = if starts_group {
+            div()
+                .opacity(opacity)
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("event-header-{index}")))
+                        .flex()
+                        .gap_2()
+                        .items_baseline()
+                        .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
+                        .child(div().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(event.sender_name.clone()))
+                        .child(div().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(time_label))
+                        .test_support()
+                        .aria_label(SharedString::from(format!("{} {}", event.sender_name, event.time_label))),
+                )
+                .child(body)
+                .children(chips)
+        } else {
+            let line = div()
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .child(div().min_w_0().flex_1().child(body))
+                .children(
+                    status.map(|status| div().flex_none().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(status)),
+                );
+            match chips {
+                Some(chips) => div().opacity(opacity).flex_1().min_w_0().flex().flex_col().child(line.w_full()).child(chips),
+                None => line.opacity(opacity).flex_1().min_w_0(),
+            }
+        };
         div()
             .id(SharedString::from(format!("event-{index}")))
+            .group("event-row")
+            .relative()
             .w_full()
             .h(px(EVENT_ROW_HEIGHT))
             .px_3()
@@ -1347,78 +1870,84 @@ impl MainView {
                 this.selected_event = Some(row_id.clone());
                 cx.notify();
             }))
-            .child(
-                div()
-                    .opacity(if dim { 0.6 } else { 1.0 })
-                    .size(px(32.0))
-                    .flex_none()
-                    .rounded(px(16.0))
-                    .bg(p.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(p.text)
-                    .child(event.sender_initials.clone()),
+            .child(if starts_group {
+                let background = if selected { p.selected } else { p.background };
+                let badge = presence_color(presence, &p).map(|color| {
+                    // Pastille de 8 px cerclée de 1 px à la couleur du fond de ligne, en bas à droite de l'avatar.
+                    div()
+                        .id(SharedString::from(format!("presence-{index}")))
+                        .absolute()
+                        .right(px(-2.0))
+                        .bottom(px(-2.0))
+                        .size(px(PRESENCE_DOT + 2.0))
+                        .rounded(px((PRESENCE_DOT + 2.0) / 2.0))
+                        .bg(background)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(PRESENCE_DOT)).rounded(px(PRESENCE_DOT / 2.0)).bg(color))
+                        .test_support()
+                        .aria_label(presence.label().unwrap_or_default())
+                });
+                let avatar_element = {
+                match avatar {
+                    // Photo de profil ronde ; sans octets (pas de photo, téléchargement en cours ou échec) : initiales.
+                    Some(image) => div()
+                        .opacity(opacity)
+                        .id(SharedString::from(format!("avatar-{index}")))
+                        .size(px(AVATAR_SIZE))
+                        .flex_none()
+                        .child(
+                            img(image)
+                                .size(px(AVATAR_SIZE))
+                                .rounded(px(AVATAR_SIZE / 2.0))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .test_support()
+                        .aria_label(SharedString::from(format!("Photo de {}", event.sender_name)))
+                        .into_any_element(),
+                    None => div()
+                        .opacity(opacity)
+                        .id(SharedString::from(format!("avatar-{index}")))
+                        .size(px(AVATAR_SIZE))
+                        .flex_none()
+                        .rounded(px(AVATAR_SIZE / 2.0))
+                        .bg(p.avatar_fallbacks[avatar_slot(&event.sender_name, p.avatar_fallbacks.len())])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(META_TEXT_SIZE))
+                        .text_color(p.background)
+                        .child(event.sender_initials.clone())
+                        .test_support()
+                        .aria_label(SharedString::from(format!("Initiales de {}", event.sender_name)))
+                        .into_any_element(),
+                }
+                };
+                div().relative().size(px(AVATAR_SIZE)).flex_none().child(avatar_element).children(badge).into_any_element()
+            } else {
+                // Suite de groupe : l'espace de l'avatar est conservé pour aligner les corps.
+                div().size(px(AVATAR_SIZE)).flex_none().into_any_element()
+            })
+            .child(text_column)
+            .children(
+                // Vignette à droite ; les actions flottent par-dessus la ligne (aucune colonne réservée).
+                media.as_ref().map(|m| {
+                    let open: Option<OpenViewer> = m.viewable().then(|| {
+                        let (key, title) = (m.key.clone(), m.filename.clone());
+                        Box::new(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_viewer(key.clone(), title.clone(), window, cx);
+                        })) as OpenViewer
+                    });
+                    div()
+                        .w(px(THUMBNAIL_SIDE as f32))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(Self::media_box(index, m, p, open))
+                }),
             )
-            .child(
-                div()
-                    .opacity(if dim { 0.6 } else { 1.0 })
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_baseline()
-                            .child(div().text_sm().text_color(p.text).child(event.sender_name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(time_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_sm()
-                            .when(deleted, |row| row.italic())
-                            .text_color(if undecryptable || failed { p.error } else { p.text_secondary })
-                            .child(body_text.clone()),
-                    ),
-            )
-            .child(
-                // Colonne de droite à bords fixes : la vignette et les boutons gardent la même
-                // abscisse d'une ligne à l'autre, quelle que soit la longueur du texte.
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(THUMBNAIL_SIDE as f32))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .children(media.as_ref().map(|m| Self::media_box(index, m, p))),
-                    )
-                    .child(
-                        div()
-                            .w(px(ACTIONS_COLUMN_WIDTH))
-                            .flex_none()
-                            .flex()
-                            .justify_end()
-                            .children(actions),
-                    ),
-            )
+            .children(actions)
             .test_support()
             .aria_label(SharedString::from(format!(
                 "{} : {}{}{}{}{}{}",
@@ -1534,7 +2063,23 @@ impl MainView {
                                     &this.images,
                                 ));
                                 let selected = this.selected_event.as_ref() == Some(&event.id);
-                                Self::event_row(index, event, read, media, selected, cx)
+                                let events = this.timeline.events();
+                                let starts = starts_group(index.checked_sub(1).map(|j| &events[j]), event);
+                                let presence = this.timeline.presence_of(&event.sender_id);
+                                let avatar = event
+                                    .sender_avatar
+                                    .as_deref()
+                                    .and_then(|mxc| this.images.get(&avatar_key(mxc)))
+                                    .cloned();
+                                let reactions = event
+                                    .event_id
+                                    .as_ref()
+                                    .map(|id| this.timeline.reactions_of(id).to_vec())
+                                    .unwrap_or_default();
+                                let picker = (event.event_id.is_some() && this.reaction_picker == event.event_id).then(|| {
+                                    PickerRender { recent: this.recent_emojis.clone(), focus: this.picker_focus.clone() }
+                                });
+                                Self::event_row(index, event, read, media, selected, RowHead { starts_group: starts, avatar, presence, reactions, picker }, cx)
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -1757,5 +2302,6 @@ impl Render for MainView {
             .child(sidebar)
             .child(center)
             .children(self.recovery_modal(cx))
+            .children(self.media_viewer(cx))
     }
 }
