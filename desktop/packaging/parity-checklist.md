@@ -47,7 +47,7 @@ Sources : `README.md` (liste « Fonctionnalités », l. 13-64 et « Problèmes c
 | Accusés de lecture (avatars des lecteurs) | README.md:48 ; INVENTAIRE.md:50-53 | « vu par … » sur le dernier message | OK | `ui/tests/actions.rs:157,333` ; `matrix/tests/homeserver.rs:795` (`m.read` du serveur, `read_by` chez l'autre) |
 | Images et fichiers : envoi et affichage, y compris chiffrés | README.md:52 ; INVENTAIRE.md:37-38 ; INVENTAIRE.md:83-84 | déchiffrement côté client, md5 identique | OK | `ui/tests/media.rs:39,131,145,201` ; `matrix/tests/homeserver.rs:523` (md5 de la source = md5 reçu, taille et dimensions annoncées) |
 | Vidéos : envoi et lecture | README.md:52 ; INVENTAIRE.md:44 | lecture dans la timeline | différent | carte fichier + ouverture externe ; aucune lecture intégrée (UI-MAPPING.md §1.2) |
-| **Bug connu : image + texte dans un même message (Element)** | README.md:167 ; CLAUDE.local.md « Défauts connus » | l'image se charge quand elle accompagne un texte | non mesuré | aucun test ne fabrique un message mixte d'Element ; non reproduit ici ; banc B13 SKIP ; à mesurer avec un vrai message Element (image avec légende, `body` ≠ `filename`) |
+| **Bug connu : image + texte dans un même message (Element)** | README.md:167 ; CLAUDE.local.md « Défauts connus » | l'image se charge quand elle accompagne un texte | OK | contenu `m.image` au format Element fabriqué (`body` = légende ≠ `filename`) : `matrix/src/timeline.rs:884` (`an_element_image_with_a_caption_keeps_both_the_caption_and_the_media`), image peinte et légende affichée : `ui/tests/media.rs:508` (`an_image_with_a_caption_shows_both_the_image_and_the_caption`) ; rejouer : `cargo test -p matrix --lib caption` (3 passés), `cargo test -p ui --test media caption` (5 passés). Non mesuré : message émis par un vrai client Element (banc B13 SKIP) |
 | Messages vocaux (enregistrement, `m.audio` + drapeaux) | README.md:53 ; INVENTAIRE.md:45 | lecteur dans la timeline | absent | aucun code audio ; drapeau vocal à poser explicitement (CLAUDE.local.md) |
 | Aperçus d'URL (Open Graph) | README.md:54 ; INVENTAIRE.md:85-86 | carte d'aperçu | absent | `grep -rE -e 'url_preview' -e 'preview_url' crates/*/src` : 0 fichier |
 | Statut personnalisé / présence | README.md:58 ; INVENTAIRE.md:58-64 ; INVENTAIRE.md:68 (n° 57) | statut visible en ligne / profil | différent | fait (V1-2B2) : pastille de présence (en ligne / absent / hors ligne) reçue par l'abonnement `presence` de `/sync` — `matrix/src/sync.rs:34` (`presence_updates`), appelée sur `response.presence` en `:99` — puis câblée jusqu'à la timeline (`app/src/root.rs:184`, `ui/src/main_view.rs:539`). Absent : statut personnalisé et réglage de sa propre présence — `grep -rnE -e custom_status -e status_msg -e set_my_presence -e set_presence_status crates/*/src` : 0 ligne, rc 1 (le seul `set_presence` du dépôt applique une présence reçue, `domain/src/event.rs:502`). Tests exécutés : `ui/tests/presence.rs:32` (`a_dot_is_drawn_only_for_a_known_state_and_updates_one_sender_without_resizing_anything`) 1 passé ; `matrix/src/sync.rs:151` — test `raw_presence_events_become_one_update_per_user_and_garbage_is_ignored`, événements `m.presence` bruts → une mise à jour par utilisateur, 3 passés. |
@@ -80,17 +80,17 @@ Sources : `README.md` (liste « Fonctionnalités », l. 13-64 et « Problèmes c
 
 | statut | lignes |
 |---|---|
-| OK | 16 |
+| OK | 17 |
 | KO | 0 |
 | absent | 30 |
 | différent | 14 |
-| non mesuré | 2 |
+| non mesuré | 1 |
 
-Somme recomptée le 2026-11-24 sur les 62 lignes de données du tableau ci-dessus : 16 + 0 + 30 + 14 + 2 = 62 (chaque ligne porte un seul statut, aucune hors des cinq valeurs, aucun `KO`).
+Somme recomptée le 2026-12-23 sur les 62 lignes de données du tableau ci-dessus : 17 + 0 + 30 + 14 + 1 = 62 (chaque ligne porte un seul statut, aucune hors des cinq valeurs, aucun `KO`).
 
 ## Rejouer les preuves
 
-- Tests d'interface (sans réseau) : `cd desktop && cargo test --locked` → **254 passés, 0 échec, 14 ignorés** (mesure du 2026-11-24 : 24 blocs `test result` — 20 binaires de test et 4 Doc-tests —, tous `ok` ; somme des `passed` = 254, somme des `ignored` = 14, ces derniers étant `matrix/tests/homeserver.rs` 13 et `ui/tests/timeline_proto.rs` 1). Code mesuré = `5bc1652` : `git diff 5bc1652 -- desktop/crates desktop/Cargo.toml desktop/Cargo.lock` ne rend rien (les commits postérieurs `7c04bc9` et `688407c` ne touchent que deux `.md`) ; la mesure a été faite à HEAD `7c04bc9`. Recoupement par attribution : `git grep -cE '^[[:space:]]*#\[(tokio::|gpui_kit::)?test' 5bc1652 -- desktop/crates` = 268 attributs, dont 14 `#[ignore]` → 268 = 254 + 14.
+- Tests d'interface (sans réseau) : `cd desktop && cargo test --locked` → **261 passés, 0 échec, 14 ignorés** (mesure du 2026-12-23, lancée avec `--offline` au lieu de `--locked` : 24 blocs `test result` — 20 binaires de test et 4 Doc-tests —, tous `ok` ; somme des `passed` = 261, somme des `ignored` = 14, ces derniers étant `matrix/tests/homeserver.rs` 13 et `ui/tests/timeline_proto.rs` 1). Code mesuré = `dd5cf3c` : mesure faite juste avant ce commit, sur les mêmes fichiers de `desktop/crates`. Recoupement par attribution : `git grep -cE '^[[:space:]]*#\[(tokio::|gpui_kit::)?test' dd5cf3c -- desktop/crates` = 275 attributs, dont 14 `#[ignore]` → 275 = 261 + 14.
 - Tests contre le homeserver de test : `packaging/bench-headless.sh` (étapes B03-B10 ; voir son rapport).
 - Recherches « absent » : le banc les rejoue pour fils et épinglage (B11, B12) ; pour les réactions (B09), il constate seulement que du code existe, sans scénario pour l'exercer — la parité les classe « différent » (fait en V1-3). Les autres sont les `grep` de la colonne « preuve ».
 - Rendu réel : `packaging/visual-check.sh` sur le poste Nobara (`.design/gpui/ENVIRONNEMENTS.md` §5).

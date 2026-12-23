@@ -81,6 +81,16 @@ impl MediaVm {
         parts.join(" · ")
     }
 
+    /// Texte de la ligne : `légende — détail`, ou `detail` seul si `body` ne fait que répéter le nom de fichier
+    /// (règle des légendes de la spec Matrix) ou est vide.
+    pub fn with_caption(&self, body: &str, detail: &str) -> String {
+        if body.trim().is_empty() || body == self.filename {
+            detail.to_owned()
+        } else {
+            format!("{body} — {detail}")
+        }
+    }
+
     /// Dimensions de la vignette dans une boîte `max × max`, ratio conservé, jamais agrandie au-delà de
     /// la boîte ; boîte carrée si les dimensions sont inconnues.
     pub fn thumbnail_size(&self, max: u32) -> (u32, u32) {
@@ -347,5 +357,13 @@ mod tests {
     fn payload_debug_never_prints_the_bytes() {
         let payload = MediaPayload::Ready(Arc::new(vec![1, 2, 3]));
         assert_eq!(format!("{payload:?}"), "Ready(3 octets)");
+    }
+
+    #[test]
+    fn a_caption_precedes_the_detail_and_a_repeated_filename_is_not_a_caption() {
+        let media = image(None, None);
+        assert_eq!(media.with_caption("Regarde ce chat", "détail"), "Regarde ce chat — détail");
+        assert_eq!(media.with_caption(&media.filename, "détail"), "détail");
+        assert_eq!(media.with_caption("  ", "détail"), "détail");
     }
 }
