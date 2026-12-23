@@ -30,6 +30,8 @@ fn msg(tag: &str, own: bool, confirmed: bool, ts: u64) -> EventVm {
         edited: false,
         read_by: Vec::new(),
         media: None,
+        reply: None,
+        mentions: Vec::new(),
     }
 }
 

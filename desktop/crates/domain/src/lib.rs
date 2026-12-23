@@ -8,12 +8,13 @@ mod media;
 mod recovery;
 mod room;
 mod session;
+mod text;
 
 pub use connection::ConnectionState;
 pub use event::{
     apply_edit, last_read_marker, Presence, merge_events, prepare_message, read_by_label, redact_event,
     typing_label, Applied, EventState, EventVm, FailedAction, MergeOutcome, SendFailure,
-    remember_recent_emoji, ReactionVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
+    remember_recent_emoji, ReactionVm, ReplyVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
     MAX_RECENT_EMOJIS, QUICK_EMOJIS, REDACTED_PLACEHOLDER,
     TYPING_IDLE_MS, TYPING_RESEND_MS, UNDECRYPTABLE_PLACEHOLDER,
 };
@@ -26,6 +27,10 @@ pub use media::{
 pub use recovery::{validate_recovery_key, KeyStatus, RecoveryKey};
 pub use room::{initials, sort_rooms, RoomKind, RoomVm};
 pub use session::{validate_login, LoginField, LoginRequest, Session, ValidationError};
+pub use text::{
+    auto_capital, find_links, find_mentions, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview,
+    rich_text, web_url, MemberVm, Mention, RichText, SpanKind, MAX_MENTION_SUGGESTIONS,
+};
 
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {

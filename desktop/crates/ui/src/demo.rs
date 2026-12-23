@@ -1,8 +1,8 @@
 //! Données factices du mode `--demo-ui` : aucune connexion, mêmes types que le flux réel.
 
 use domain::{
-    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, RoomId, RoomKind,
-    RoomVm, UNDECRYPTABLE_PLACEHOLDER,
+    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
+    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER,
 };
 
 /// Taille d'une page de la timeline de démonstration.
@@ -48,6 +48,27 @@ fn demo_user_id(name: &str) -> &'static str {
     }
 }
 
+/// Membres des salons de démonstration.
+pub fn demo_members() -> Vec<MemberVm> {
+    [(DEMO_ALICE, "Alice Demo"), (DEMO_BOB, "Bob Demo"), (DEMO_ME, "Moi (démo)")]
+        .map(|(user_id, name)| MemberVm { user_id: user_id.to_owned(), name: name.to_owned() })
+        .into()
+}
+
+/// Deux messages à la suite de la page : un lien, puis une réponse qui mentionne un membre.
+pub fn reply_events() -> Vec<EventVm> {
+    let question = EventVm {
+        body: "La doc est ici : https://spec.matrix.org/latest/ (section « rich replies »)".to_owned(),
+        ..demo_event(DEMO_MESSAGES)
+    };
+    let answer = EventVm {
+        body: format!("Merci {DEMO_ALICE}, je lis ça avec @moi"),
+        reply: question.event_id.clone().map(|event_id| ReplyVm { event_id, sender_name: None, body: None }),
+        ..demo_event(DEMO_MESSAGES + 1)
+    };
+    vec![question, answer]
+}
+
 fn demo_event(rank: usize) -> EventVm {
     // Un message sur quatre est de moi : ceux-là peuvent être modifiés ou supprimés.
     let own = rank % 4 == 3;
@@ -85,6 +106,8 @@ fn demo_event(rank: usize) -> EventVm {
             Vec::new()
         },
         media: None,
+        reply: None,
+        mentions: Vec::new(),
     }
 }
 
@@ -146,6 +169,8 @@ fn media_event(
         edited: false,
         read_by: Vec::new(),
         media: Some(media),
+        reply: None,
+        mentions: Vec::new(),
     }
 }
 

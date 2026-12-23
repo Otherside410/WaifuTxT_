@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::media::{sniff_image_format, MediaLoad, MediaPayload, MediaVm};
-use crate::{EventId, RoomId};
+use crate::{EventId, MemberVm, RoomId};
 
 /// État d'affichage d'un message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +96,15 @@ pub fn remember_recent_emoji(recent: &mut Vec<String>, emoji: &str) {
     recent.truncate(MAX_RECENT_EMOJIS);
 }
 
+/// Message auquel un autre répond (`m.in_reply_to`). L'auteur et le texte manquent tant que le message cité n'est pas
+/// chargé, ou s'il est introuvable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyVm {
+    pub event_id: EventId,
+    pub sender_name: Option<String>,
+    pub body: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventVm {
     /// Identifiant **stable pendant toute la vie du message** : il ne change pas quand un écho local est
@@ -126,12 +135,21 @@ pub struct EventVm {
     pub read_by: Vec<String>,
     /// Média joint (image, fichier, audio, vidéo) ; `None` pour un message texte.
     pub media: Option<MediaVm>,
+    /// Message cité, si celui-ci est une réponse.
+    pub reply: Option<ReplyVm>,
+    /// Identifiants des utilisateurs mentionnés (`m.mentions.user_ids`).
+    pub mentions: Vec<String>,
 }
 
 impl EventVm {
     /// Peut-on modifier ou supprimer ce message ? Le mien, confirmé par le serveur, ni supprimé ni en échec.
     pub fn can_edit_or_delete(&self) -> bool {
         self.is_own && self.event_id.is_some() && self.state == EventState::Normal
+    }
+
+    /// Texte du message proposé à la copie ; `None` pour un média (comme le client web).
+    pub fn copyable_text(&self) -> Option<&str> {
+        (self.media.is_none() && self.state == EventState::Normal).then_some(self.body.as_str())
     }
 }
 
@@ -286,12 +304,16 @@ pub enum TimelineUpdate {
     Failed { room: RoomId, message: String },
     /// L'envoi d'un message n'a pas pu être mis en file : `text` est le brouillon à restituer.
     SendFailed { room: RoomId, text: String, message: String },
+    /// La réponse à `event_id` n'a pas pu être mise en file : `text` est le brouillon à restituer.
+    ReplyFailed { room: RoomId, event_id: EventId, text: String, message: String },
     /// L'édition de `event_id` a échoué : `text` est la version saisie, à restituer.
     EditFailed { room: RoomId, event_id: EventId, text: String, message: String },
     /// La suppression de `event_id` a échoué.
     DeleteFailed { room: RoomId, event_id: EventId, message: String },
     /// Membres qui écrivent actuellement dans le salon (moi exclu), par nom court.
     Typing { room: RoomId, users: Vec<String> },
+    /// Membres du salon (liste complète : remplace la précédente).
+    Members { room: RoomId, members: Vec<MemberVm> },
     /// Réactions de tous les messages confirmés du salon (instantané complet : remplace la table latérale).
     Reactions { room: RoomId, reactions: Vec<(EventId, Vec<ReactionVm>)> },
     /// L'ajout ou le retrait de la réaction `key` sur `event_id` a échoué.
@@ -308,9 +330,11 @@ impl TimelineUpdate {
             Self::Events { room, .. }
             | Self::Failed { room, .. }
             | Self::SendFailed { room, .. }
+            | Self::ReplyFailed { room, .. }
             | Self::EditFailed { room, .. }
             | Self::DeleteFailed { room, .. }
             | Self::Typing { room, .. }
+            | Self::Members { room, .. }
             | Self::Reactions { room, .. }
             | Self::ReactionFailed { room, .. }
             | Self::Media { room, .. }
@@ -341,6 +365,8 @@ pub struct Applied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailedAction {
     Send,
+    /// Réponse au message donné.
+    Reply(EventId),
     /// Envoi d'une pièce jointe depuis le chemin donné.
     Attach(String),
     Edit(EventId),
@@ -382,6 +408,8 @@ pub struct TimelineState {
     presence: HashMap<String, Presence>,
     /// Table latérale des réactions, par id d'événement réel. Propre au salon sélectionné (effacée par `select`).
     reactions: HashMap<EventId, Vec<ReactionVm>>,
+    /// Membres du salon sélectionné (autocomplétion et mise en forme des mentions).
+    members: Vec<MemberVm>,
 }
 
 impl Default for TimelineState {
@@ -398,6 +426,7 @@ impl Default for TimelineState {
             media: HashMap::new(),
             presence: HashMap::new(),
             reactions: HashMap::new(),
+            members: Vec::new(),
         }
     }
 }
@@ -445,6 +474,16 @@ impl TimelineState {
     /// Membres qui écrivent dans le salon sélectionné.
     pub fn typing(&self) -> &[String] {
         &self.typing
+    }
+
+    /// Membres du salon sélectionné (vide tant qu'ils ne sont pas chargés).
+    pub fn members(&self) -> &[MemberVm] {
+        &self.members
+    }
+
+    /// Message chargé portant l'identifiant d'événement réel `event_id`.
+    pub fn event(&self, event_id: &EventId) -> Option<&EventVm> {
+        self.events.iter().find(|e| e.event_id.as_ref() == Some(event_id))
     }
 
     /// Faut-il envoyer un accusé de lecture ? Oui une seule fois par dernier message distant, quand la
@@ -582,6 +621,11 @@ impl TimelineState {
                 self.send_failure = Some(SendFailure { text, message, action: FailedAction::Send });
                 Applied::default()
             }
+            TimelineUpdate::ReplyFailed { event_id, text, message, .. } => {
+                self.send_failure =
+                    Some(SendFailure { text, message, action: FailedAction::Reply(event_id) });
+                Applied::default()
+            }
             TimelineUpdate::EditFailed { event_id, text, message, .. } => {
                 self.send_failure =
                     Some(SendFailure { text, message, action: FailedAction::Edit(event_id) });
@@ -597,6 +641,10 @@ impl TimelineState {
             }
             TimelineUpdate::Typing { users, .. } => {
                 self.typing = users;
+                Applied::default()
+            }
+            TimelineUpdate::Members { members, .. } => {
+                self.members = members;
                 Applied::default()
             }
             TimelineUpdate::Reactions { reactions, .. } => {
@@ -664,6 +712,8 @@ mod tests {
             edited: false,
             read_by: Vec::new(),
             media: None,
+            reply: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -1304,5 +1354,40 @@ mod tests {
         assert_eq!(recent[0], QUICK_EMOJIS[5], "un émoji déjà présent remonte en tête");
         assert_eq!(recent.iter().filter(|e| *e == QUICK_EMOJIS[5]).count(), 1);
         assert_eq!(recent.len(), MAX_RECENT_EMOJIS);
+    }
+
+    #[test]
+    fn only_healthy_text_messages_can_be_copied() {
+        assert_eq!(ev("$1", 1).copyable_text(), Some("msg $1"));
+        for state in [EventState::Supprime, EventState::Indechiffrable, EventState::Local, EventState::EchecEnvoi] {
+            assert_eq!(EventVm { state, ..ev("$1", 1) }.copyable_text(), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn members_belong_to_the_selected_room() {
+        let mut state = TimelineState::default();
+        state.select(RoomId::from("!a"));
+        let members = vec![MemberVm { user_id: "@alice:x".into(), name: "Alice".into() }];
+        assert!(state.apply(TimelineUpdate::Members { room: RoomId::from("!b"), members: members.clone() }).ignored);
+        assert!(state.members().is_empty());
+        state.apply(TimelineUpdate::Members { room: RoomId::from("!a"), members: members.clone() });
+        assert_eq!(state.members(), members);
+        state.select(RoomId::from("!b"));
+        assert!(state.members().is_empty(), "les membres de l'ancien salon sont oubliés");
+    }
+
+    #[test]
+    fn a_failed_reply_keeps_its_target_and_its_draft() {
+        let mut state = TimelineState::default();
+        state.select(RoomId::from("!a"));
+        state.apply(TimelineUpdate::ReplyFailed {
+            room: RoomId::from("!a"),
+            event_id: EventId::from("$cible"),
+            text: "brouillon".into(),
+            message: "x".into(),
+        });
+        let failure = state.send_failure().expect("échec mémorisé");
+        assert_eq!((failure.text.as_str(), &failure.action), ("brouillon", &FailedAction::Reply(EventId::from("$cible"))));
     }
 }
