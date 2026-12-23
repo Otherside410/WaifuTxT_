@@ -280,6 +280,12 @@ fn media_of(message_type: &MessageType) -> Option<(MediaVm, Option<ImageRequest>
     Some((media, request))
 }
 
+fn message_content(message_type: &MessageType, requests: &mut Vec<ImageRequest>) -> (String, Option<MediaVm>) {
+    let (media, request) = media_of(message_type).unzip();
+    requests.extend(request.flatten());
+    (message_type.body().to_owned(), media) // pour un média : la légende, ou le nom de fichier s'il n'y en a pas
+}
+
 /// `HH:MM` dans le fuseau donné ; chaîne vide si l'horodatage est hors bornes.
 pub fn format_time_label<Tz: TimeZone>(timestamp_ms: u64, zone: &Tz) -> String
 where
@@ -370,15 +376,9 @@ fn to_event_vm(
     let (body, mut state) = match &content.kind {
         MsgLikeKind::Message(message) => {
             edited = message.is_edited();
-            match media_of(message.msgtype()) {
-                Some((vm, request)) => {
-                    requests.extend(request);
-                    let name = vm.filename.clone();
-                    media = Some(vm);
-                    (name, EventState::Normal)
-                }
-                None => (message.body().to_owned(), EventState::Normal),
-            }
+            let (text, vm) = message_content(message.msgtype(), requests);
+            media = vm;
+            (text, EventState::Normal)
         }
         MsgLikeKind::UnableToDecrypt(_) => {
             (UNDECRYPTABLE_PLACEHOLDER.to_owned(), EventState::Indechiffrable)
@@ -864,5 +864,47 @@ mod tests {
     fn localpart_strips_sigil_and_server() {
         assert_eq!(localpart("@alice:example.org"), "alice");
         assert_eq!(localpart("alice"), "alice");
+    }
+
+    /// Contenu brut tel qu'Element l'envoie : `body` = légende, `filename` = fichier.
+    fn element_media(msgtype: &str, body: &str, filename: Option<&str>) -> MessageType {
+        let mut json = serde_json::json!({
+            "msgtype": msgtype,
+            "body": body,
+            "url": "mxc://localhost/abc",
+            "info": { "mimetype": "image/png", "size": 2048, "w": 800, "h": 600 },
+        });
+        if let Some(filename) = filename {
+            json["filename"] = filename.into();
+        }
+        serde_json::from_value::<RoomMessageEventContent>(json).expect("contenu m.room.message").msgtype
+    }
+
+    #[test]
+    fn an_element_image_with_a_caption_keeps_both_the_caption_and_the_media() {
+        let mut requests = Vec::new();
+        let message = element_media("m.image", "Regarde ce chat", Some("chat.png"));
+        let (body, media) = message_content(&message, &mut requests);
+        let media = media.expect("média");
+        assert_eq!((media.kind, media.filename.as_str()), (MediaKind::Image, "chat.png"));
+        assert_eq!((media.width, media.height, media.size), (Some(800), Some(600), Some(2048)));
+        assert_eq!(requests.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["mxc://localhost/abc"]);
+        assert_eq!(body, "Regarde ce chat", "la légende n'est pas écrasée par le nom de fichier");
+    }
+
+    #[test]
+    fn every_media_kind_keeps_its_caption() {
+        for msgtype in ["m.file", "m.audio", "m.video"] {
+            let (body, media) = message_content(&element_media(msgtype, "légende", Some("piece.bin")), &mut Vec::new());
+            assert_eq!((body.as_str(), media.expect("média").filename.as_str()), ("légende", "piece.bin"), "{msgtype}");
+        }
+    }
+
+    #[test]
+    fn a_media_without_a_caption_has_its_filename_as_body() {
+        for filename in [None, Some("chat.png")] {
+            let (body, media) = message_content(&element_media("m.image", "chat.png", filename), &mut Vec::new());
+            assert_eq!((body.as_str(), media.expect("média").filename.as_str()), ("chat.png", "chat.png"));
+        }
     }
 }

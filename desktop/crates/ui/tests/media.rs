@@ -452,3 +452,79 @@ fn the_viewer_image_element_fills_exactly_the_frame_that_ends_where_the_caption_
     })
     .expect("fenêtre");
 }
+
+/// Ouvre un salon qui contient une image `chat.png` dont le corps est `body`, avec `payload` comme octets reçus.
+fn row_of_an_image_with_body(cx: &mut TestAppContext, body: &str, payload: MediaPayload) -> (String, bool, f32) {
+    let (handle, view) = open_main(cx, false);
+    let rooms = ui::demo::demo_rooms();
+    let room = rooms[1].id.clone();
+    let key = "mxc://demo/legende";
+    let event = EventVm {
+        id: EventId::from("$img"),
+        sender_name: "Alice".into(),
+        sender_initials: "A".into(),
+        sender_avatar: None,
+        sender_id: String::new(),
+        timestamp_ms: 1,
+        time_label: "12:00".into(),
+        body: body.into(),
+        state: EventState::Normal,
+        event_id: Some(EventId::from("$real-img")),
+        is_own: false,
+        edited: false,
+        read_by: Vec::new(),
+        media: Some(MediaVm {
+            key: key.into(),
+            kind: MediaKind::Image,
+            filename: "chat.png".into(),
+            size: None,
+            mime: None,
+            width: Some(64),
+            height: Some(48),
+            encrypted: false,
+            status: MediaStatus::Available,
+        }),
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| view.set_rooms(RoomsState::Ready(rooms), cx));
+        window.render_frame(cx);
+        window.click("room-1", cx);
+        window.render_frame(cx);
+        view.update(cx, |view, cx| {
+            view.apply_timeline(
+                TimelineUpdate::Events { room: room.clone(), events: vec![event], at_start: Some(true) },
+                cx,
+            );
+            view.apply_timeline(TimelineUpdate::Media { room: room.clone(), key: key.into(), payload }, cx);
+        });
+        window.render_frame(cx);
+        let height = f32::from(window.find(row_id(0)).bounds().size.height);
+        (row(window, 0), window.try_find("media-image-0").is_some(), height)
+    })
+    .expect("fenêtre")
+}
+
+#[gpui_kit::test]
+fn an_image_with_a_caption_shows_both_the_image_and_the_caption(cx: &mut TestAppContext) {
+    let ready = MediaPayload::Ready(Arc::new(ui::demo::gradient_bmp(64, 48)));
+    let (label, painted, height) = row_of_an_image_with_body(cx, "Regarde ce chat", ready);
+    assert!(painted, "image peinte");
+    assert_eq!(label, "Alice : Regarde ce chat — chat.png · 64×48");
+    assert!((height - EVENT_ROW_HEIGHT).abs() < 0.5, "hauteur de ligne constante : {height}");
+}
+
+#[gpui_kit::test]
+fn an_unavailable_image_still_shows_its_caption(cx: &mut TestAppContext) {
+    let failed = MediaPayload::Failed("404".to_owned());
+    let (label, painted, _) = row_of_an_image_with_body(cx, "Regarde ce chat", failed);
+    assert!(!painted);
+    assert!(label.contains("Regarde ce chat — ") && label.contains("chat.png"), "{label}");
+}
+
+#[gpui_kit::test]
+fn an_image_without_a_caption_does_not_repeat_its_filename(cx: &mut TestAppContext) {
+    let ready = MediaPayload::Ready(Arc::new(ui::demo::gradient_bmp(64, 48)));
+    let (label, painted, _) = row_of_an_image_with_body(cx, "chat.png", ready);
+    assert!(painted);
+    assert_eq!(label, "Alice : chat.png · 64×48");
+}

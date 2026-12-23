@@ -1700,15 +1700,15 @@ impl MainView {
             Some(status) => format!("{} · {status}", event.time_label),
             None => event.time_label.clone(),
         };
-        // Deuxième ligne : le texte, ou le résumé du média (nom · taille · dimensions · type).
+        // Deuxième ligne : le texte, ou la légende et le résumé du média (nom · taille · dimensions · type).
         let body_text = match (&event.media, media.as_ref().map(|m| &m.display)) {
-            (Some(m), Some(MediaDisplay::Unavailable(reason))) => format!("{reason} — {}", m.filename),
+            (Some(m), Some(MediaDisplay::Unavailable(reason))) => m.with_caption(&event.body, &format!("{reason} — {}", m.filename)),
             (Some(m), Some(MediaDisplay::UploadFailed(_))) => format!("Envoi échoué : {}", m.filename),
             (Some(m), Some(MediaDisplay::Uploading(percent))) => match percent {
                 Some(p) => format!("Envoi de {} : {p} %", m.filename),
                 None => format!("Envoi de {}…", m.filename),
             },
-            (Some(m), _) => m.summary(),
+            (Some(m), _) => m.with_caption(&event.body, &m.summary()),
             (None, _) => event.body.clone(),
         };
         // « Réagir » : tout message confirmé et sain, le mien ou non ; modifier/supprimer : le mien seulement.
