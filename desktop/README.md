@@ -6,15 +6,15 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Pile : `gpui-kit 0.9.1` (rendu), `matrix-sdk 0.19.1` + `matrix-sdk-ui 0.19.1` (protocole, E2EE), Tokio 1.x (réseau).
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
-- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (16 fonctions prouvées OK sur 62 lignes de
-  référence, 30 absentes, 14 différentes, 2 non mesurées).
+- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (17 fonctions prouvées OK sur 62 lignes de
+  référence, 30 absentes, 14 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 254 tests, 14 ignorés (réseau/homeserver)
+cargo test --locked                        # 261 tests, 14 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
