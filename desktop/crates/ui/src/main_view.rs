@@ -9,9 +9,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use domain::{
-    auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
-    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId, VerificationCommand, ProfileCommand, ProfileSection,
-    ProfileUpdate, DesktopSettings,
+    auto_capital, avatar_key, emoji_query, replace_shortcodes, same_emoji, search_emojis, Badge, Emoji, localpart, mention_insertion, mention_query,
+    mention_suggestions, quote_preview, rich_text, MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
+    VerificationCommand, ProfileCommand, ProfileSection, ProfileUpdate, DesktopSettings, MAX_EMOJI_SUGGESTIONS,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -28,6 +28,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::demo;
+use crate::emoji_picker::{EmojiPicker, EmojiPickerEvent};
 use crate::grouping::{actions_visible_at_rest, avatar_slot, send_enabled, starts_group, status_suffix};
 use crate::markup;
 use crate::modal::ModalState;
@@ -71,8 +72,6 @@ const TYPING_WAIFU_HEIGHT: f32 = 32.0;
 /// Délai avant la confirmation simulée d'un envoi en mode démonstration.
 const DEMO_CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 /// Pastille de réaction : hauteur fixe, glissée sous le corps du message dans les 48 px de la ligne.
-/// Largeur du sélecteur : huit cellules de 28 px et le remplissage.
-const PICKER_WIDTH: f32 = 8.0 * 28.0 + 16.0;
 const REACTION_CHIP_HEIGHT: f32 = 18.0;
 /// Hauteur et interligne des deux lignes de texte d'un message **qui porte des réactions** (13 px de corps) :
 /// 15 + 15 + 18 (pastilles) = 48 px, quelle que soit la police. Sans réaction, rien n'est touché.
@@ -95,7 +94,7 @@ struct RowHead<'a> {
     /// Réactions du message (table latérale), vide : aucune rangée.
     reactions: Vec<ReactionVm>,
     /// Le sélecteur d'émojis de ce message est ouvert, avec les récents de la session et le focus du panneau.
-    picker: Option<PickerRender>,
+    picker: Option<Entity<EmojiPicker>>,
     /// « Réponse à Alice : aperçu », sur la ligne d'en-tête.
     reply: Option<String>,
     /// Membres du salon, pour reconnaître les mentions du corps.
@@ -108,10 +107,23 @@ struct MentionPopup {
     index: usize,
 }
 
-/// Ce qu'il faut pour dessiner le sélecteur rapide d'un message.
-struct PickerRender {
-    recent: Vec<String>,
-    focus: FocusHandle,
+/// Ce que complétera l'émoji choisi.
+#[derive(Clone, PartialEq)]
+enum PickerTarget {
+    Reaction(EventId),
+    Composer,
+}
+
+/// Sélecteur d'émojis ouvert (un seul à la fois).
+struct OpenPicker {
+    target: PickerTarget,
+    view: Entity<EmojiPicker>,
+}
+
+/// Autocomplétion `:code` du champ de message.
+struct EmojiPopup {
+    items: Vec<&'static Emoji>,
+    index: usize,
 }
 
 /// Ce que la liste de salons affiche.
@@ -404,11 +416,10 @@ pub struct MainView {
     demo_hold_pending: bool,
     /// Mode `--demo-ui` : aucune connexion, la saisie de clé n'est jamais transmise.
     demo: bool,
-    /// Message dont le sélecteur d'émojis est ouvert, et son focus (pris à l'ouverture pour que Échap le ferme).
-    reaction_picker: Option<EventId>,
-    picker_focus: FocusHandle,
-    /// Dernière fermeture par clic extérieur (message, instant, position du clic), voir [`PICKER_REOPEN_GUARD`].
-    picker_dismissed: Option<(EventId, std::time::Instant, Point<Pixels>)>,
+    emoji_picker: Option<OpenPicker>,
+    /// Dernière fermeture par clic extérieur (cible, instant, position du clic), voir [`PICKER_REOPEN_GUARD`].
+    picker_dismissed: Option<(PickerTarget, std::time::Instant, Point<Pixels>)>,
+    emoji_popup: Option<EmojiPopup>,
     /// Émojis récents de la session, le plus récent en tête (rien n'est persisté).
     recent_emojis: Vec<String>,
     /// Fenêtre « Paramètres » ouverte.
@@ -515,9 +526,9 @@ impl MainView {
             demo_sent: 0,
             demo_hold_pending: false,
             demo: false,
-            reaction_picker: None,
-            picker_focus: cx.focus_handle(),
+            emoji_picker: None,
             picker_dismissed: None,
+            emoji_popup: None,
             recent_emojis: Vec::new(),
             settings: None,
             selected_space: None,
@@ -780,9 +791,10 @@ impl MainView {
         let mut view = Self::demo_timeline(window, cx);
         remember_recent_emoji(&mut view.recent_emojis, QUICK_EMOJIS[6]);
         remember_recent_emoji(&mut view.recent_emojis, QUICK_EMOJIS[2]);
-        view.reaction_picker = view.timeline.events().last().and_then(|event| event.event_id.clone());
+        if let Some(event_id) = view.timeline.events().last().and_then(|event| event.event_id.clone()) {
+            view.open_picker(PickerTarget::Reaction(event_id), window, cx);
+        }
         view.selected_event = view.timeline.events().last().map(|event| event.id.clone());
-        window.focus(&view.picker_focus, cx);
         view
     }
 
@@ -860,7 +872,8 @@ impl MainView {
         self.replying = None;
         self.mention = None;
         self.pending_delete = None;
-        self.reaction_picker = None;
+        self.emoji_picker = None;
+        self.emoji_popup = None;
         self.reader = None;
         self.stop_typing(cx);
         self.timeline.select(id.clone());
@@ -1092,7 +1105,7 @@ impl MainView {
             return;
         };
         let typed = self.composer.read(cx).value();
-        let Some(body) = prepare_message(&typed) else {
+        let Some(body) = prepare_message(&replace_shortcodes(&typed)) else {
             return;
         };
         match self.editing.clone() {
@@ -1183,6 +1196,7 @@ impl MainView {
         // Le bouton « Envoyer » dépend du contenu : on redessine à chaque changement.
         cx.notify();
         self.refresh_mentions(cx);
+        self.refresh_emoji_popup(cx);
         let Some(room) = self.timeline.room().cloned() else {
             return;
         };
@@ -1346,30 +1360,107 @@ impl MainView {
         cx.notify();
     }
 
-    /// Ouvre (ou ferme) le sélecteur d'émojis du message `event_id` ; le focus passe au panneau pour que Échap le ferme.
-    fn toggle_picker(&mut self, event_id: EventId, click: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Bouton d'un sélecteur d'émojis : l'ouvre, ou ferme le sien.
+    fn toggle_picker(&mut self, target: PickerTarget, click: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Même geste que le clic extérieur qui vient de fermer ce sélecteur : le bouton se comporte en bascule.
         let near = |a: Point<Pixels>, b: Point<Pixels>| {
             f32::from((a.x - b.x).abs()) <= PICKER_SAME_GESTURE && f32::from((a.y - b.y).abs()) <= PICKER_SAME_GESTURE
         };
         let recently_dismissed = matches!(
             (&self.picker_dismissed, click.mouse_position()),
-            (Some((id, at, down)), Some(up)) if *id == event_id && at.elapsed() < PICKER_REOPEN_GUARD && near(*down, up)
+            (Some((closed, at, down)), Some(up)) if *closed == target && at.elapsed() < PICKER_REOPEN_GUARD && near(*down, up)
         );
         self.picker_dismissed = None;
-        if self.reaction_picker.as_ref() == Some(&event_id) || recently_dismissed {
-            self.reaction_picker = None;
+        if self.picker_for(&target).is_some() || recently_dismissed {
+            self.emoji_picker = None;
         } else {
-            self.reaction_picker = Some(event_id);
-            window.focus(&self.picker_focus, cx);
+            self.open_picker(target, window, cx);
         }
         cx.notify();
     }
 
-    fn close_picker(&mut self, cx: &mut Context<Self>) {
-        if self.reaction_picker.take().is_some() {
-            cx.notify();
+    fn open_picker(&mut self, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let (this, for_target) = (cx.weak_entity(), target.clone());
+        let on_event = move |event: EmojiPickerEvent, window: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| this.picker_event(&for_target, event, window, cx)).ok();
+        };
+        let view = cx.new(|cx| EmojiPicker::new(self.recent_emojis.clone(), on_event, window, cx));
+        self.emoji_picker = Some(OpenPicker { target, view });
+    }
+
+    /// Choix ou fermeture du sélecteur ouvert pour `target`.
+    fn picker_event(&mut self, target: &PickerTarget, event: EmojiPickerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Un sélecteur déjà remplacé n'a plus rien à dire.
+        let Some(open) = self.emoji_picker.take_if(|open| open.target == *target) else {
+            return;
+        };
+        match (event, open.target) {
+            (EmojiPickerEvent::Picked(emoji), PickerTarget::Reaction(event_id)) => self.react(event_id, emoji, cx),
+            (EmojiPickerEvent::Picked(emoji), PickerTarget::Composer) => {
+                remember_recent_emoji(&mut self.recent_emojis, &emoji);
+                self.insert_in_composer(None, emoji, window, cx);
+            }
+            (EmojiPickerEvent::Dismissed(Some(position)), target) => {
+                self.picker_dismissed = Some((target, std::time::Instant::now(), position));
+            }
+            (EmojiPickerEvent::Dismissed(None), PickerTarget::Composer) => {
+                self.composer.update(cx, |state, cx| state.focus(window, cx));
+            }
+            (EmojiPickerEvent::Dismissed(None), PickerTarget::Reaction(_)) => {}
         }
+        cx.notify();
+    }
+
+    /// Sélecteur ouvert pour `target`.
+    fn picker_for(&self, target: &PickerTarget) -> Option<Entity<EmojiPicker>> {
+        self.emoji_picker.as_ref().filter(|open| open.target == *target).map(|open| open.view.clone())
+    }
+
+    /// Écrit `text` dans le champ de message, à la place de `range` ou, sans elle, de la sélection (au curseur s'il n'y en a pas).
+    fn insert_in_composer(&mut self, range: Option<std::ops::Range<usize>>, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |state, cx| {
+            if let Some(range) = range {
+                state.set_selected_range(range, cx);
+            }
+            state.replace(text, window, cx);
+            state.focus(window, cx);
+        });
+    }
+
+    /// Ouvre, met à jour ou ferme l'autocomplétion selon le `:code` qui précède le curseur.
+    fn refresh_emoji_popup(&mut self, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let mut items = emoji_query(&text, state.cursor()).map(|range| search_emojis(&text[range])).unwrap_or_default();
+        items.truncate(MAX_EMOJI_SUGGESTIONS);
+        self.emoji_popup = (!items.is_empty()).then_some(EmojiPopup { items, index: 0 });
+    }
+
+    /// Flèches haut / bas dans les propositions, en boucle ; `false` si l'autocomplétion est fermée.
+    fn move_emoji_popup(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = &mut self.emoji_popup else {
+            return false;
+        };
+        let count = popup.items.len();
+        popup.index = (popup.index + if down { 1 } else { count - 1 }) % count;
+        cx.notify();
+        true
+    }
+
+    /// Remplace le `:code` tapé par la proposition `index`, ou celle en surbrillance ; `false` s'il n'y a rien à compléter.
+    fn accept_emoji(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = self.emoji_popup.take() else {
+            return false;
+        };
+        cx.notify();
+        let state = self.composer.read(cx);
+        // Curseur déplacé hors du code depuis l'ouverture : la liste se ferme, la touche garde son effet normal.
+        let (Some(range), Some(emoji)) = (emoji_query(&state.value(), state.cursor()), popup.items.get(index.unwrap_or(popup.index))) else {
+            return false;
+        };
+        remember_recent_emoji(&mut self.recent_emojis, emoji.text);
+        self.insert_in_composer(Some(range), format!("{} ", emoji.text), window, cx);
+        true
     }
 
     /// Réaction `key` (ajout ou retrait, décidé par le SDK) sur `event_id` : le sélecteur se ferme, l'émoji passe en
@@ -1379,8 +1470,11 @@ impl MainView {
             return;
         };
         self.timeline.clear_send_failure();
-        self.reaction_picker = None;
+        self.emoji_picker = None;
         remember_recent_emoji(&mut self.recent_emojis, &key);
+        // Déjà posée par quelqu'un avec ou sans sélecteur de variation : on rejoint sa pastille au lieu d'en créer une jumelle.
+        let known = self.timeline.reactions_of(&event_id).iter().find(|reaction| same_emoji(&reaction.key, &key));
+        let key = known.map_or(key, |reaction| reaction.key.clone());
         if self.demo {
             self.timeline.toggle_reaction_local(&event_id, &key, "moi");
         } else {
@@ -1737,32 +1831,33 @@ impl MainView {
                     // Autocomplétion ouverte : ces touches la pilotent au lieu d'agir sur le champ (phase de capture, donc
                     // avant lui). Fermée, elles gardent leur effet habituel.
                     .capture_action(cx.listener(|this, action: &Enter, window, cx| {
-                        if !action.shift && this.accept_mention(None, window, cx) {
+                        if !action.shift && (this.accept_mention(None, window, cx) || this.accept_emoji(None, window, cx)) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                        if this.accept_mention(None, window, cx) {
+                        if this.accept_mention(None, window, cx) || this.accept_emoji(None, window, cx) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                        if this.move_mention(true, cx) {
+                        if this.move_mention(true, cx) || this.move_emoji_popup(true, cx) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                        if this.move_mention(false, cx) {
+                        if this.move_mention(false, cx) || this.move_emoji_popup(false, cx) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                        if this.mention.take().is_some() {
+                        if this.mention.take().is_some() | this.emoji_popup.take().is_some() {
                             cx.notify();
                             cx.stop_propagation();
                         }
                     }))
                     .children(self.mention.as_ref().map(|popup| Self::mention_popup(popup, p, cx)))
+                    .children(self.emoji_popup.as_ref().map(|popup| Self::emoji_popup(popup, p, cx)))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1795,6 +1890,17 @@ impl MainView {
                                     .text_size(px(META_TEXT_SIZE))
                                     .text_color(p.text_secondary)
                                     .child(COMPOSER_HINT),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(Button::new("emoji-button").label("Émoji").small().disabled(!enabled).on_click(cx.listener(
+                                        |this, click, window, cx| this.toggle_picker(PickerTarget::Composer, click, window, cx),
+                                    )))
+                                    .children(
+                                        self.picker_for(&PickerTarget::Composer)
+                                            .map(|view| Self::anchored_picker("composer-emoji-picker", view, true)),
+                                    ),
                             )
                             .child(
                                 Button::new("attach-button")
@@ -2197,79 +2303,60 @@ impl MainView {
         )
     }
 
-    /// Sélecteur rapide ancré au bouton « Réagir » : récents de la session (8 max, le plus récent en tête) puis
-    /// grille fixe de 16 émojis. Échap, un clic extérieur ou un choix le ferme.
-    fn reaction_picker(
-        target: &Option<EventId>,
-        picker: PickerRender,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let PickerRender { recent, focus } = picker;
-        let cell = |id: String, emoji: &str, target: &Option<EventId>, cx: &mut Context<Self>| {
-            let (event_id, key) = (target.clone(), emoji.to_owned());
-            Button::new(SharedString::from(id))
-                .ghost()
-                .xsmall()
-                .label(emoji.to_owned())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(id) = event_id.clone() {
-                        this.react(id, key.clone(), cx);
-                    }
-                }))
-        };
-        let recents = (!recent.is_empty()).then(|| {
-            div()
-                .id("reaction-picker-recent")
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child("Récents"))
-                .child(div().flex().flex_wrap().children(
-                    recent.iter().enumerate().map(|(n, emoji)| cell(format!("picker-recent-{n}"), emoji, target, cx)),
-                ))
-                .test_support()
-                .aria_label("Émojis récents")
-        });
+    /// Sélecteur d'émojis accroché à son bouton : sous lui pour une réaction, au-dessus pour le champ de message.
+    fn anchored_picker(id: &'static str, view: Entity<EmojiPicker>, above: bool) -> impl IntoElement {
+        let anchor = if above { Anchor::BottomRight } else { Anchor::TopRight };
         div()
             .absolute()
-            .top_full()
             .right_0()
+            .when(above, |this| this.top_0())
+            .when(!above, |this| this.top_full())
             .child(deferred(
-                anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.0)).child(
-                    div()
-                        .id("reaction-picker")
-                        .track_focus(&focus)
-                        .w(px(PICKER_WIDTH))
-                        .p_2()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .rounded_md()
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.border)
-                        .shadow_md()
-                        .occlude()
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.close_picker(cx);
-                            }
-                        }))
-                        .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            if let Some(id) = this.reaction_picker.take() {
-                                this.picker_dismissed = Some((id, std::time::Instant::now(), event.position));
-                                cx.notify();
-                            }
-                        }))
-                        .children(recents)
-                        .child(div().flex().flex_wrap().children(
-                            QUICK_EMOJIS.iter().enumerate().map(|(n, emoji)| cell(format!("picker-emoji-{n}"), emoji, target, cx)),
-                        ))
-                        .test_support()
-                        .aria_label("Choisir une réaction"),
-                ),
+                anchored().anchor(anchor).snap_to_window_with_margin(px(8.0)).child(div().id(id).child(view).test_support()),
             ))
+    }
+
+    /// Propositions d'émojis, au-dessus du champ de message.
+    fn emoji_popup(popup: &EmojiPopup, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = popup.items.iter().enumerate().map(|(n, emoji)| {
+            let active = n == popup.index;
+            let label = format!("{} :{}:{}", emoji.text, emoji.shortcode(), if active { " [sélectionné]" } else { "" });
+            div()
+                .id(SharedString::from(format!("emoji-suggestion-{n}")))
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if active { p.selected } else { p.panel })
+                .hover(|style| style.bg(p.hover))
+                .child(div().child(emoji.text))
+                .child(div().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(format!(":{}:", emoji.shortcode())))
+                .child(div().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(emoji.name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.accept_emoji(Some(n), window, cx);
+                }))
+                .test_support()
+                .aria_label(SharedString::from(label))
+        });
+        div().absolute().bottom_full().left_0().w_full().pb_1().child(deferred(
+            div()
+                .id("emoji-popup")
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .shadow_md()
+                .occlude()
+                .children(rows)
+                .test_support()
+                .aria_label("Émojis proposés"),
+        ))
     }
 
     fn event_row(
@@ -2325,10 +2412,10 @@ impl MainView {
             let react_button = Button::new(SharedString::from(format!("react-{index}")))
                 .label("Réagir")
                 .xsmall()
-                .on_click(cx.listener(move |this, click, window, cx| this.toggle_picker(react_id.clone(), click, window, cx)));
-            let panel = picker.map(|picker| {
-                Self::reaction_picker(&event.event_id, picker, p, cx)
-            });
+                .on_click(cx.listener(move |this, click, window, cx| {
+                    this.toggle_picker(PickerTarget::Reaction(react_id.clone()), click, window, cx)
+                }));
+            let panel = picker.map(|view| Self::anchored_picker("reaction-picker", view, false));
             div()
                 .id(SharedString::from(format!("actions-{index}")))
                 .absolute()
@@ -2749,9 +2836,7 @@ impl MainView {
                                     .as_ref()
                                     .map(|id| this.timeline.reactions_of(id).to_vec())
                                     .unwrap_or_default();
-                                let picker = (event.event_id.is_some() && this.reaction_picker == event.event_id).then(|| {
-                                    PickerRender { recent: this.recent_emojis.clone(), focus: this.picker_focus.clone() }
-                                });
+                                let picker = event.event_id.clone().and_then(|id| this.picker_for(&PickerTarget::Reaction(id)));
                                 let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
                                 let members = this.timeline.members();
                                 let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members };

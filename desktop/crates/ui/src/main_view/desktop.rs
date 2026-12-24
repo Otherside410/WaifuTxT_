@@ -25,7 +25,7 @@ impl MainView {
     /// Exécute `shortcut` ; `false` : rien à faire ici, la touche garde son effet habituel.
     fn run_shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Une fenêtre par-dessus gère elle-même ses touches.
-        if self.modal.is_open() || self.viewer.is_some() || self.reaction_picker.is_some() {
+        if self.modal.is_open() || self.viewer.is_some() || self.emoji_picker.is_some() {
             return false;
         }
         match shortcut {

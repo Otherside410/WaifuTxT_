@@ -81,13 +81,13 @@ impl ReactionVm {
     }
 }
 
-/// Émojis proposés par le sélecteur rapide (grille fixe, sans recherche).
+/// Émojis « rapides », proposés en tête du sélecteur.
 pub const QUICK_EMOJIS: [&str; 16] = [
     "👍", "👎", "❤️", "😂", "😮", "😢", "🎉", "🙏", "🔥", "👀", "✅", "❌", "😍", "🤔", "👏", "💯",
 ];
 
-/// Nombre maximal d'émojis récents mémorisés pour la session.
-pub const MAX_RECENT_EMOJIS: usize = 8;
+/// Nombre maximal d'émojis récents mémorisés pour la session : deux lignes du sélecteur, comme sur le web.
+pub const MAX_RECENT_EMOJIS: usize = 18;
 
 /// Place `emoji` en tête des récents (sans doublon), la liste étant tronquée à [`MAX_RECENT_EMOJIS`].
 pub fn remember_recent_emoji(recent: &mut Vec<String>, emoji: &str) {
@@ -1350,6 +1350,9 @@ mod tests {
     #[test]
     fn recent_emojis_are_most_recent_first_without_duplicates_and_capped() {
         let mut recent = Vec::new();
+        for n in 0..MAX_RECENT_EMOJIS {
+            remember_recent_emoji(&mut recent, &format!("ancien {n}"));
+        }
         for emoji in QUICK_EMOJIS.iter().take(10) {
             remember_recent_emoji(&mut recent, emoji);
         }

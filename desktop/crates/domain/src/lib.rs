@@ -4,6 +4,7 @@ use std::fmt;
 
 mod connection;
 mod desktop;
+mod emoji;
 mod event;
 mod highlight;
 mod keys;
@@ -20,6 +21,9 @@ mod verification;
 
 pub use connection::ConnectionState;
 pub use desktop::{escape_notification_markup, notification_body, should_notify, DesktopSettings, IncomingMessage};
+pub use emoji::{
+    emoji_query, emojis, replace_shortcodes, same_emoji, search_emojis, Emoji, EMOJI_GROUPS, MAX_EMOJI_SUGGESTIONS,
+};
 pub use event::{
     apply_edit, last_read_marker, Presence, merge_events, prepare_message, read_by_label, redact_event,
     typing_label, Applied, EventState, EventVm, FailedAction, MergeOutcome, SendFailure,
