@@ -14,7 +14,7 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 456 tests, 19 ignorés (réseau/homeserver)
+cargo test --locked                        # 468 tests, 19 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
@@ -53,6 +53,7 @@ utilisateur.
 - panneau des membres (Ctrl+Maj+M) et carte de profil : message privé, mention ;
 - fenêtre « Profil » : photo recadrée, bannière, nom, bio, présence et statut, appareils ;
 - notifications de bureau, instance unique, lancement au démarrage (Linux), barre de titre maison, raccourcis (liste dans la fenêtre « Bureau », Ctrl+,) ;
+- sélecteur d'émojis (réactions et champ de message) et complétion `:code` ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.

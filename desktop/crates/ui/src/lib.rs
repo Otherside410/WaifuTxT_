@@ -2,6 +2,7 @@
 
 pub mod demo;
 pub mod frame;
+pub mod emoji_picker;
 pub mod grouping;
 pub mod login;
 pub mod main_view;
@@ -16,6 +17,7 @@ pub mod theme_gpui;
 pub mod timeline_proto;
 
 pub use frame::WindowFrame;
+pub use emoji_picker::{EmojiPicker, EmojiPickerEvent};
 pub use login::{initial_homeserver, LoginEvent, LoginView, DEFAULT_HOMESERVER};
 pub use main_view::{
     classify_pick, Handoff, KeyHandoff, MainEvent, MainView, PickResult, RoomsState, EVENT_ROW_HEIGHT,
