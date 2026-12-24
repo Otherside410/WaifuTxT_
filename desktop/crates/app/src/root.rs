@@ -3,11 +3,11 @@
 
 use domain::{ConnectionState, DesktopSettings, Session, Settings, TimelineUpdate, VerificationUpdate};
 use gpui_kit::*;
-use matrix::{Client, SyncUpdate, TimelineCommand};
+use matrix::{Client, SyncUpdate, ThreadsCommand, TimelineCommand};
 use ui::settings::AppSettings;
-use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette};
+use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette, ThreadCommand};
 
-use crate::bridge::{Bridge, MembersHandle, SessionResult, SyncHandle, TimelineHandle, VerificationHandle};
+use crate::bridge::{Bridge, MembersHandle, SessionResult, SyncHandle, ThreadsHandle, TimelineHandle, VerificationHandle};
 use crate::{autostart, settings};
 
 enum Screen {
@@ -23,6 +23,10 @@ enum Screen {
         verifications: VerificationHandle,
         /// Membres du salon affiché, tant que leur panneau est ouvert.
         members: Option<MembersHandle>,
+        /// Fil ouvert dans son panneau.
+        thread: Option<TimelineHandle>,
+        /// Liste des fils du salon, tant qu'elle est affichée.
+        threads: Option<ThreadsHandle>,
     },
 }
 
@@ -280,6 +284,27 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MainEvent::OpenThread { room, root } => this.open_thread(main, room.clone(), root.clone(), window, cx),
+            MainEvent::CloseThread => {
+                if let Screen::SignedIn { thread, .. } = &mut this.screen {
+                    *thread = None;
+                }
+            }
+            MainEvent::Thread(command) => {
+                if let Screen::SignedIn { thread: Some(thread), .. } = &this.screen {
+                    // Une tâche arrêtée l'a déjà annoncé dans le panneau, avec sa raison.
+                    thread.command(match command.clone() {
+                        ThreadCommand::Send(body) => TimelineCommand::SendText(body),
+                        ThreadCommand::Edit { event_id, body } => TimelineCommand::Edit { event_id: event_id.to_string(), body },
+                        ThreadCommand::Delete(event_id) => TimelineCommand::Redact { event_id: event_id.to_string() },
+                        ThreadCommand::LoadOlder => TimelineCommand::LoadOlder,
+                        ThreadCommand::MarkRead => TimelineCommand::MarkRead,
+                    });
+                }
+            }
+            MainEvent::WatchThreads(room) => this.watch_threads(main, room.clone(), window, cx),
+            MainEvent::MoreThreads => this.threads_command(ThreadsCommand::LoadMore),
+            MainEvent::RefreshThreads => this.threads_command(ThreadsCommand::Refresh),
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
@@ -336,7 +361,7 @@ impl AppRoot {
         })
         .detach();
 
-        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None };
+        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None, thread: None, threads: None };
         cx.notify();
     }
 
@@ -412,6 +437,52 @@ impl AppRoot {
             }
         })
         .detach();
+    }
+
+    /// Ouvre le fil `root` ; le précédent est abandonné, et ses dernières réponses ignorées par la vue.
+    fn open_thread(&mut self, main: &Entity<MainView>, room: domain::RoomId, root: domain::EventId, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::SignedIn { client, thread, .. } = &mut self.screen else {
+            return;
+        };
+        let (mut updates, handle) = self.bridge.open_thread(client.clone(), room, root.clone());
+        *thread = Some(handle);
+        let main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Some(update) = updates.recv().await {
+                if main.update(cx, |main, cx| main.apply_thread(&root, update, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Suit les fils de `room`, ou plus aucun ; l'ancien suivi est interrompu.
+    fn watch_threads(&mut self, main: &Entity<MainView>, room: Option<domain::RoomId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::SignedIn { client, threads, .. } = &mut self.screen else {
+            return;
+        };
+        let Some(room) = room else {
+            *threads = None;
+            return;
+        };
+        let (mut updates, handle) = self.bridge.watch_threads(client.clone(), room);
+        *threads = Some(handle);
+        let main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Some(update) = updates.recv().await {
+                if main.update(cx, |main, cx| main.apply_threads(update, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn threads_command(&self, command: ThreadsCommand) {
+        if let Screen::SignedIn { threads: Some(threads), .. } = &self.screen {
+            threads.command(command);
+        }
     }
 
     /// Applique `f` à la timeline active, s'il y en a une.

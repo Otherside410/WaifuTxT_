@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::media::{sniff_image_format, MediaLoad, MediaPayload, MediaVm};
-use crate::{message_blocks, Block, EventId, MemberVm, RoomId};
+use crate::{message_blocks, Block, EventId, MemberVm, RoomId, ThreadBadge};
 
 /// État d'affichage d'un message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,6 +320,8 @@ pub enum TimelineUpdate {
     Members { room: RoomId, members: Vec<MemberVm> },
     /// Réactions de tous les messages confirmés du salon (instantané complet : remplace la table latérale).
     Reactions { room: RoomId, reactions: Vec<(EventId, Vec<ReactionVm>)> },
+    /// Fils dont l'origine est dans la timeline, par id d'événement réel (instantané complet, comme les réactions).
+    Threads { room: RoomId, threads: Vec<(EventId, ThreadBadge)> },
     /// L'ajout ou le retrait de la réaction `key` sur `event_id` a échoué.
     ReactionFailed { room: RoomId, event_id: EventId, key: String, message: String },
     /// Octets d'un média téléchargé (ou échec) pour l'identifiant logique `key`.
@@ -340,6 +342,7 @@ impl TimelineUpdate {
             | Self::Typing { room, .. }
             | Self::Members { room, .. }
             | Self::Reactions { room, .. }
+            | Self::Threads { room, .. }
             | Self::ReactionFailed { room, .. }
             | Self::Media { room, .. }
             | Self::AttachmentFailed { room, .. } => room,
@@ -414,6 +417,8 @@ pub struct TimelineState {
     reactions: HashMap<EventId, Vec<ReactionVm>>,
     /// Membres du salon sélectionné (autocomplétion et mise en forme des mentions).
     members: Vec<MemberVm>,
+    /// Table latérale des fils, par id d'événement réel de leur origine. Propre au salon sélectionné.
+    threads: HashMap<EventId, ThreadBadge>,
 }
 
 impl Default for TimelineState {
@@ -431,6 +436,7 @@ impl Default for TimelineState {
             presence: HashMap::new(),
             reactions: HashMap::new(),
             members: Vec::new(),
+            threads: HashMap::new(),
         }
     }
 }
@@ -554,6 +560,16 @@ impl TimelineState {
         self.reactions.get(event_id).map_or(&[], Vec::as_slice)
     }
 
+    /// Fil dont ce message est l'origine, s'il a au moins une réponse.
+    pub fn thread_of(&self, event_id: &EventId) -> Option<&ThreadBadge> {
+        self.threads.get(event_id)
+    }
+
+    /// Origines des fils connus.
+    pub fn thread_roots(&self) -> impl Iterator<Item = &EventId> {
+        self.threads.keys()
+    }
+
     /// Ajoute ou retire ma réaction `key` au message `target` en local (mode démonstration ; en réel, c'est le SDK
     /// qui s'en charge et l'état revient par [`TimelineUpdate::Reactions`]). Renvoie `true` si elle est ajoutée.
     pub fn toggle_reaction_local(&mut self, target: &EventId, key: &str, me: &str) -> bool {
@@ -653,6 +669,10 @@ impl TimelineState {
             }
             TimelineUpdate::Reactions { reactions, .. } => {
                 self.reactions = reactions.into_iter().filter(|(_, list)| !list.is_empty()).collect();
+                Applied::default()
+            }
+            TimelineUpdate::Threads { threads, .. } => {
+                self.threads = threads.into_iter().filter(|(_, badge)| badge.replies > 0).collect();
                 Applied::default()
             }
             TimelineUpdate::ReactionFailed { event_id, key, message, .. } => {

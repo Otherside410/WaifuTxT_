@@ -1377,3 +1377,45 @@ async fn a_profile_change_is_seen_by_another_device_which_can_then_be_deleted() 
     let Ok(ProfileUpdate::Devices(devices)) = deleted else { panic!("{deleted:?}") };
     assert!(devices.iter().any(|device| device.current) && devices.iter().all(|device| device.id != id));
 }
+
+/// GH66 — un fil commencé avec la relation que posent le web et Element (`m.thread`, repli compris) dans un salon chiffré est lu par
+/// l'autre membre, qui y répond ; la réponse revient dans le fil, pas dans la timeline du salon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn an_encrypted_thread_started_elsewhere_is_read_and_answered() {
+    let (alice_account, bob_account) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let (alice, bob) = (sign_in(&alice_account, dirs.0.path()).await, sign_in(&bob_account, dirs.1.path()).await);
+    let room = encrypted_room(&alice, &bob).await;
+    let (alice_sync, bob_sync) = (Sync::start(&alice), Sync::start(&bob));
+    let sdk_room = alice.get_room(&room).expect("salon");
+    let (origin, first, answer) = (unique("origine"), unique("premiere"), unique("reponse"));
+    let root = sdk_room.send_raw("m.room.message", serde_json::json!({ "msgtype": "m.text", "body": origin })).await.expect("origine");
+    let root = root.response.event_id.to_string();
+    let content = serde_json::json!({ "msgtype": "m.text", "body": first, "m.relates_to": {
+        "rel_type": "m.thread", "event_id": root, "is_falling_back": true, "m.in_reply_to": { "event_id": root } } });
+    sdk_room.send_raw("m.room.message", content).await.expect("réponse du web");
+
+    let start = |client: &Client| {
+        let (commands, command_rx) = unbounded_channel();
+        let (tx, updates) = unbounded_channel();
+        let (client, cache) = (client.clone(), Arc::new(MediaCache::new()));
+        let publish = move |update| {
+            let _ = tx.send(update);
+        };
+        let task = tokio::spawn(matrix::run_thread(client, RoomId::from(room.as_str()), root.as_str().into(), command_rx, cache, publish));
+        Timeline { task, commands, updates, events: Vec::new(), media: HashMap::new(), typing: None, at_start: None, reactions: Vec::new() }
+    };
+    let (mut alice_thread, mut bob_thread) = (start(&alice), start(&bob));
+    bob_thread.until_events("le fil déchiffré", |events| has_text(events, &origin) && has_text(events, &first)).await;
+    bob_thread.send(TimelineCommand::SendText(answer.clone()));
+    alice_thread.until_events("la réponse de bob dans le fil", |events| has_text(events, &answer)).await;
+    let mut main = Timeline::start(&alice, &room);
+    let shown = main.until_events("l'origine dans le salon", |events| has_text(events, &origin)).await;
+    assert!(!has_text(&shown, &first) && !has_text(&shown, &answer), "les réponses restent dans le fil");
+    for timeline in [alice_thread, bob_thread, main] {
+        timeline.stop().await;
+    }
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}

@@ -1,7 +1,7 @@
 //! Données factices du mode `--demo-ui` : aucune connexion, mêmes types que le flux réel.
 
 use domain::{
-    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
+    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, ThreadBadge, ThreadVm, ThreadsUpdate, RoomId,
     RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, DeviceVm, ImageBytes, InviteVm, MemberCardVm, MemberRole, MembersStatus, MembersUpdate, Presence,
     ProfileCommand, ProfileUpdate, ProfileVm, RoomMemberVm, SasEmoji, UserId, VerificationPeer, VerificationStage, VerificationVm,
 };
@@ -132,6 +132,57 @@ pub fn demo_member_card() -> MemberCardVm {
 /// Seul le message direct avec Alice existe dans la démonstration.
 pub fn demo_direct(user: &UserId) -> Result<RoomId, String> {
     if user.as_str() == DEMO_ALICE { Ok(RoomId::from(DM_ID)) } else { Err("Mode démonstration : aucune connexion.".to_owned()) }
+}
+
+/// Rang du message qui est l'origine du fil de démonstration.
+const DEMO_THREAD_AT: usize = DEMO_MESSAGES - 4;
+
+fn demo_thread_badge() -> ThreadBadge {
+    ThreadBadge { replies: 3, latest_sender: Some("Moi (démo)".to_owned()) }
+}
+
+pub fn demo_thread_badges() -> Vec<(EventId, ThreadBadge)> {
+    demo_event(DEMO_THREAD_AT).event_id.map(|root| (root, demo_thread_badge())).into_iter().collect()
+}
+
+/// Messages du fil `root` : trois réponses pour celui de la démonstration, aucune pour un message sans fil.
+pub fn demo_thread(root: &EventId) -> Vec<EventVm> {
+    let answers = ["Bonne idée, continuons ici.", "Je relis et je te dis.", "Merci à tous les deux !"];
+    let found = (0..DEMO_MESSAGES).map(demo_event).find(|event| event.event_id.as_ref() == Some(root));
+    let is_demo_thread = demo_thread_badges().iter().any(|(id, _)| id == root);
+    let answers = answers.iter().enumerate().filter(|_| is_demo_thread).map(|(n, body)| EventVm {
+        id: EventId::from(format!("$demo-fil-{n}").as_str()),
+        event_id: Some(EventId::from(format!("$demo-fil-ev-{n}").as_str())),
+        body: (*body).to_owned(),
+        // Alice, Bob, puis moi, après tous les messages du salon.
+        ..demo_event(DEMO_MESSAGES + 1 + n)
+    });
+    found.into_iter().chain(answers).collect()
+}
+
+/// Ma `n`-ième réponse, affichée aussitôt.
+pub fn demo_thread_answer(n: u32, body: &str) -> EventVm {
+    EventVm {
+        id: EventId::from(format!("$demo-fil-envoi-{n}").as_str()),
+        event_id: Some(EventId::from(format!("$demo-fil-envoi-ev-{n}").as_str())),
+        body: body.to_owned(),
+        ..demo_event(DEMO_MESSAGES + 3 + 4 * n as usize)
+    }
+}
+
+pub fn demo_threads(room: &RoomId) -> ThreadsUpdate {
+    let root = demo_event(DEMO_THREAD_AT);
+    let threads = root.event_id.clone().map(|id| ThreadVm {
+        root: id,
+        sender_name: root.sender_name.clone(),
+        preview: root.body.clone(),
+        time_label: root.time_label.clone(),
+        badge: demo_thread_badge(),
+        latest_time_label: demo_event(DEMO_MESSAGES + 3).time_label,
+        latest_preview: "Merci à tous les deux !".to_owned(),
+        latest_ms: demo_event(DEMO_MESSAGES + 3).timestamp_ms,
+    });
+    ThreadsUpdate::List { room: room.clone(), threads: threads.into_iter().collect(), complete: true }
 }
 
 fn demo_user_id(name: &str) -> &'static str {
