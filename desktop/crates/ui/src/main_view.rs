@@ -12,7 +12,7 @@ use domain::{
     auto_capital, avatar_key, emoji_query, replace_shortcodes, same_emoji, search_emojis, Badge, Emoji, localpart, mention_insertion, mention_query,
     mention_suggestions, quote_preview, rich_text, MemberVm, PinCommand, Presence, ReplyVm, ThreadBadge, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
     VerificationCommand, ProfileCommand, ProfileSection, ProfileUpdate, DesktopSettings, MAX_EMOJI_SUGGESTIONS,
-    last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
+    last_read_marker, mention_spans, needs_full_view, preview, preview_is_cut, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
     RoomKind, RoomVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
@@ -60,6 +60,8 @@ const SIDEBAR_WIDTH: f32 = 280.0;
 pub const EVENT_ROW_HEIGHT: f32 = 48.0;
 /// Avatar de l'en-tête de groupe.
 const AVATAR_SIZE: f32 = 32.0;
+/// Largeur d'une ligne hors corps : marges (2 × 12), avatar, espace (12) et gouttière de défilement (12).
+const ROW_SIDE_SPACE: f32 = 24.0 + AVATAR_SIZE + 12.0 + 12.0;
 /// Diamètre de la pastille de présence (hors anneau de 1 px).
 const PRESENCE_DOT: f32 = 8.0;
 /// Échelle typographique de la timeline : corps 13 px, métadonnées 11 px.
@@ -112,6 +114,27 @@ struct RowHead<'a> {
     thread: Option<ThreadBadge>,
     /// Épingler ou désépingler, si j'en ai le droit.
     pin: Option<PinCommand>,
+    /// De quoi savoir si le corps tient sur la ligne.
+    clip: RowClip,
+}
+
+/// Police du corps et largeur dont il dispose sur sa ligne ; `None` tant que la liste n'a pas été mesurée.
+struct RowClip {
+    text_system: std::rc::Rc<WindowTextSystem>,
+    font: Font,
+    available: Option<Pixels>,
+}
+
+impl RowClip {
+    /// `text`, sur une seule ligne, dépasse-t-il la place disponible ?
+    fn cuts(&self, text: &str) -> bool {
+        let Some(available) = self.available else {
+            return false;
+        };
+        let text = text.replace('\n', " ");
+        let run = TextRun { len: text.len(), font: self.font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+        self.text_system.layout_line(&text, px(BODY_TEXT_SIZE), &[run], None).width > available
+    }
 }
 
 /// Autocomplétion `@` ouverte : membres proposés et ligne active.
@@ -2180,6 +2203,15 @@ impl MainView {
         cx.notify();
     }
 
+    /// Texte brut du lecteur : le message, ou la légende entière suivie du résumé du média.
+    fn reader_text(event: &EventVm) -> String {
+        match &event.media {
+            Some(media) if !event.body.trim().is_empty() && event.body != media.filename => format!("{}\n{}", event.body, media.summary()),
+            Some(media) => media.summary(),
+            None => event.body.clone(),
+        }
+    }
+
     fn close_reader(&mut self, cx: &mut Context<Self>) {
         if self.reader.take().is_some() {
             cx.notify();
@@ -2191,7 +2223,15 @@ impl MainView {
     fn message_reader(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = Palette::of(cx);
         let id = self.reader.as_ref()?;
-        let event = self.timeline.events().iter().find(|event| &event.id == id && !event.blocks.is_empty())?;
+        let event = self
+            .timeline
+            .events()
+            .iter()
+            .find(|event| {
+                &event.id == id
+                    && event.state != EventState::Supprime
+                    && (!event.blocks.is_empty() || !event.body.trim().is_empty() || event.media.is_some())
+            })?;
         let label = SharedString::from(format!("Message de {}", event.sender_name));
         Some(
             div()
@@ -2257,7 +2297,12 @@ impl MainView {
                                 .p_4()
                                 .text_size(px(BODY_TEXT_SIZE))
                                 .text_color(p.text)
-                                .child(markup::render_blocks(&event.blocks, &p, cx)),
+                                .child(if event.blocks.is_empty() {
+                                    let text = SharedString::from(Self::reader_text(event));
+                                    div().id("message-reader-text").child(text.clone()).test_support().aria_label(text).into_any_element()
+                                } else {
+                                    markup::render_blocks(&event.blocks, &p, cx).into_any_element()
+                                }),
                         )
                         .test_support()
                         .aria_label("Contenu du message"),
@@ -2411,7 +2456,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
-        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members, thread, pin } = head;
+        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members, thread, pin, clip } = head;
         // Réactions et pastille de fil partagent la même rangée.
         let has_chips = !reactions.is_empty() || thread.is_some();
         let undecryptable = event.state == EventState::Indechiffrable;
@@ -2539,7 +2584,10 @@ impl MainView {
             .aria_label(SharedString::from(body_text.clone()));
         // Avant le texte : les actions de la ligne, posées à droite au survol, ne le recouvrent pas.
         let full_id = event.id.clone();
-        let full_button = (event.media.is_none() && needs_full_view(&event.blocks)).then(|| {
+        // « Voir tout » dès que la ligne ne dit pas tout : mise en forme, retour à la ligne, résumé tronqué ou texte plus large que la place.
+        let text_only = event.media.is_none();
+        let cut = (text_only && (needs_full_view(&event.blocks) || preview_is_cut(&event.blocks))) || event.body.trim().contains('\n') || clip.cuts(&body_text);
+        let full_button = (cut && !deleted && !failed && !undecryptable).then(|| {
             div()
                 .id(SharedString::from(format!("full-{index}")))
                 .flex_none()
@@ -2858,7 +2906,10 @@ impl MainView {
                 let list = uniform_list(
                     "timeline",
                     count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        // Largeur mesurée à la trame précédente ; zéro tant que la liste n'a jamais été posée.
+                        let list_width = this.list_frame.bounds().size.width;
+                        let font = window.text_style().font();
                         let end = range.end.min(this.timeline.events().len());
                         let start = range.start.min(end);
                         let marker = last_read_marker(this.timeline.events());
@@ -2894,7 +2945,8 @@ impl MainView {
                                 let picker = event.event_id.clone().and_then(|id| this.picker_for(&PickerTarget::Reaction(id)));
                                 let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
                                 let members = this.timeline.members();
-                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread, pin: this.pin_command(event) };
+                                let clip = RowClip { text_system: window.text_system().clone(), font: font.clone(), available: (list_width > px(0.0)).then(|| list_width - px(ROW_SIDE_SPACE)) };
+                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread, pin: this.pin_command(event), clip };
                                 Self::event_row(index, event, read, media, selected, head, cx)
                             })
                             .collect::<Vec<_>>()
