@@ -124,13 +124,20 @@ mod tests {
         Passphrase::new(text.to_owned())
     }
 
+    /// Chemin complet sur ce système : Windows exige un lecteur, `/a` y est relatif.
+    const FILE: &str = if cfg!(windows) { r"C:\a\cles.txt" } else { "/a/cles.txt" };
+
+    fn home() -> &'static Path {
+        Path::new(if cfg!(windows) { r"C:\Users\a" } else { "/home/a" })
+    }
+
     fn check(action: KeyFileAction, path: &str, pass: &str, again: &str) -> Result<PathBuf, String> {
-        validate_key_file(action, path, secret(pass), &secret(again), Some(Path::new("/home/a"))).map(|request| request.path)
+        validate_key_file(action, path, secret(pass), &secret(again), Some(home())).map(|request| request.path)
     }
 
     #[test]
     fn the_passphrase_never_appears_in_debug_output() {
-        let request = validate_key_file(KeyFileAction::Import, "/a", secret("tres-SECRET"), &secret(""), None).expect("valide");
+        let request = validate_key_file(KeyFileAction::Import, FILE, secret("tres-SECRET"), &secret(""), None).expect("valide");
         assert!(!format!("{request:?}").contains("SECRET"));
         assert!(!format!("{:?}", secret("tres-SECRET")).contains("SECRET"));
         assert_eq!(request.passphrase.expose(), "tres-SECRET");
@@ -138,8 +145,8 @@ mod tests {
 
     #[test]
     fn an_export_needs_a_long_enough_confirmed_passphrase() {
-        let export = |pass: &str, again: &str| check(KeyFileAction::Export, "/a/cles.txt", pass, again);
-        assert_eq!(export("éééééééé", "éééééééé"), Ok(PathBuf::from("/a/cles.txt")));
+        let export = |pass: &str, again: &str| check(KeyFileAction::Export, FILE, pass, again);
+        assert_eq!(export("éééééééé", "éééééééé"), Ok(PathBuf::from(FILE)));
         assert!(export("", "").is_err_and(|m| m.contains("Saisis")));
         assert!(export("1234567", "1234567").is_err_and(|m| m.contains("trop courte")));
         assert!(export("12345678", "12345678 ").is_err_and(|m| m.contains("identiques")), "les espaces comptent");
@@ -147,14 +154,19 @@ mod tests {
 
     #[test]
     fn an_import_accepts_any_non_empty_passphrase_without_confirmation() {
-        assert!(check(KeyFileAction::Import, "/a", "x", "").is_ok(), "un fichier d'Element peut avoir une phrase courte");
-        assert!(check(KeyFileAction::Import, "/a", "", "").is_err());
+        assert!(check(KeyFileAction::Import, FILE, "x", "").is_ok(), "un fichier d'Element peut avoir une phrase courte");
+        assert!(check(KeyFileAction::Import, FILE, "", "").is_err_and(|m| m.contains("Saisis")));
     }
 
     #[test]
     fn a_path_is_complete_and_the_home_folder_is_expanded() {
         let import = |path: &str| check(KeyFileAction::Import, path, "x", "");
-        assert_eq!(import(" ~/cles.txt "), Ok(PathBuf::from("/home/a/cles.txt")));
+        assert_eq!(import(" ~/cles.txt "), Ok(home().join("cles.txt")));
+        assert_eq!(import(FILE), Ok(PathBuf::from(FILE)));
+        let middle = home().join("~").join("cles.txt");
+        assert_eq!(import(&middle.to_string_lossy()), Ok(middle), "seul un « ~/ » initial est développé");
+        #[cfg(windows)]
+        assert!(import("/a/cles.txt").is_err(), "sans lecteur, le chemin n'est pas complet");
         for refused in ["", "  ", "cles.txt", "./cles.txt", "~autre/cles.txt"] {
             assert!(import(refused).is_err(), "{refused:?}");
         }

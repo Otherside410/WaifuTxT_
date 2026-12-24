@@ -19,6 +19,9 @@ use ui::{MainEvent, MainView};
 
 type Handle = WindowHandle<Root>;
 
+/// Chemin complet sur ce système : Windows exige un lecteur, `/tmp` y est relatif.
+const FILE: &str = if cfg!(windows) { r"C:\tmp\cles.txt" } else { "/tmp/cles.txt" };
+
 #[derive(Default)]
 struct Sent {
     commands: Vec<VerificationCommand>,
@@ -195,7 +198,7 @@ fn an_export_checks_the_passphrase_and_never_exposes_it(cx: &mut TestAppContext)
     click(cx, handle, "keys-export");
     click(cx, handle, "security-submit");
     assert_eq!(label(cx, handle, "security-error").as_deref(), Some("Choisis un fichier."));
-    fill(cx, handle, "keys-path", "/tmp/cles.txt");
+    fill(cx, handle, "keys-path", FILE);
     fill(cx, handle, "keys-passphrase", "tres-SECRET");
     fill(cx, handle, "keys-confirmation", "autre");
     click(cx, handle, "security-submit");
@@ -207,7 +210,7 @@ fn an_export_checks_the_passphrase_and_never_exposes_it(cx: &mut TestAppContext)
     {
         let sent = sent.borrow();
         let request = sent.files.first().expect("demande");
-        assert_eq!((request.action, &request.path, request.overwrite), (KeyFileAction::Export, &PathBuf::from("/tmp/cles.txt"), false));
+        assert_eq!((request.action, &request.path, request.overwrite), (KeyFileAction::Export, &PathBuf::from(FILE), false));
         assert_eq!(request.passphrase.expose(), "tres-SECRET");
         assert!(!sent.debug.contains("SECRET"), "{}", sent.debug);
     }
@@ -216,9 +219,9 @@ fn an_export_checks_the_passphrase_and_never_exposes_it(cx: &mut TestAppContext)
     click(cx, handle, "security-submit");
     assert_eq!(sent.borrow().files.len(), 2, "la saisie est gardée après un échec : on peut réessayer");
 
-    finish(cx, handle, &view, Ok(KeyFileReport::Exported { keys: 3, path: "/tmp/cles.txt".into() }));
-    assert!(label(cx, handle, "security-report").unwrap_or_default().contains("3 clés dans /tmp/cles.txt"));
-    fill(cx, handle, "keys-path", "/tmp/cles.txt");
+    finish(cx, handle, &view, Ok(KeyFileReport::Exported { keys: 3, path: FILE.into() }));
+    assert!(label(cx, handle, "security-report").unwrap_or_default().contains(&format!("3 clés dans {FILE}")));
+    fill(cx, handle, "keys-path", FILE);
     click(cx, handle, "security-submit");
     assert_eq!(label(cx, handle, "security-error").as_deref(), Some("Saisis la phrase secrète."), "phrases effacées après l'export");
     assert!(!shown(cx, handle, "security-report"));
@@ -231,13 +234,13 @@ fn a_file_chosen_in_the_system_picker_may_be_replaced(cx: &mut TestAppContext) {
     click(cx, handle, "keys-export");
     click(cx, handle, "keys-browse");
     assert!(cx.did_prompt_for_new_path());
-    cx.simulate_new_path_selection(|_| Some(PathBuf::from("/tmp/choisi.txt")));
+    cx.simulate_new_path_selection(|_| Some(PathBuf::from(FILE)));
     cx.run_until_parked();
     fill(cx, handle, "keys-passphrase", "phrase secrète");
     fill(cx, handle, "keys-confirmation", "phrase secrète");
     click(cx, handle, "security-submit");
     let sent = sent.borrow();
-    assert_eq!(sent.files.iter().map(|f| (f.path.clone(), f.overwrite)).collect::<Vec<_>>(), [(PathBuf::from("/tmp/choisi.txt"), true)]);
+    assert_eq!(sent.files.iter().map(|f| (f.path.clone(), f.overwrite)).collect::<Vec<_>>(), [(PathBuf::from(FILE), true)]);
 }
 
 #[gpui_kit::test]
@@ -249,12 +252,12 @@ fn an_import_reports_its_result_and_closing_forgets_the_passphrase(cx: &mut Test
     click(cx, handle, "keys-browse");
     cx.simulate_path_prompt_response(|options| {
         assert!(options.files && !options.directories);
-        Some(vec![PathBuf::from("/tmp/element-keys.txt")])
+        Some(vec![PathBuf::from(FILE)])
     });
     cx.run_until_parked();
     fill(cx, handle, "keys-passphrase", "x");
     click(cx, handle, "security-submit");
-    assert_eq!(sent.borrow().files.first().map(|f| (f.action, f.path.clone())), Some((KeyFileAction::Import, "/tmp/element-keys.txt".into())));
+    assert_eq!(sent.borrow().files.first().map(|f| (f.action, f.path.clone())), Some((KeyFileAction::Import, FILE.into())));
     escape(cx, handle);
     assert!(shown(cx, handle, "security-window"), "pas de fermeture pendant l'import");
     finish(cx, handle, &view, Err("Phrase secrète incorrecte (ou fichier modifié).".into()));
@@ -268,7 +271,7 @@ fn an_import_reports_its_result_and_closing_forgets_the_passphrase(cx: &mut Test
     assert!(!shown(cx, handle, "security-window"));
     click(cx, handle, "security-open");
     click(cx, handle, "keys-import");
-    fill(cx, handle, "keys-path", "/tmp/a");
+    fill(cx, handle, "keys-path", FILE);
     click(cx, handle, "security-submit");
     assert_eq!(label(cx, handle, "security-error").as_deref(), Some("Saisis la phrase secrète."));
 }
