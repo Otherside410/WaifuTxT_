@@ -1,6 +1,8 @@
 //! Point d'entrée de `waifu-desktop` : ouvre la fenêtre principale.
 
+mod autostart;
 mod bridge;
+mod instance;
 mod root;
 mod settings;
 mod update;
@@ -12,11 +14,14 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 use bridge::Bridge;
+use instance::Instance;
 use root::AppRoot;
-use ui::MainView;
+use ui::{MainView, WindowFrame};
 
 /// Nom de l'application, utilisé comme titre de fenêtre.
 const APP_TITLE: &str = "WaifuChat";
+/// Identité pour le système (notifications, regroupement des fenêtres) : le nom du fichier `.desktop` de l'AppImage.
+const APP_ID: &str = "waifu-desktop";
 
 /// Nom du dossier de données du client natif, sous le dossier de données de l'utilisateur
 /// (Linux : `~/.local/share/waifu-desktop-rust/`).
@@ -26,6 +31,8 @@ const DATA_DIR_NAME: &str = "waifu-desktop-rust";
 
 const WINDOW_WIDTH: f32 = 1200.0;
 const WINDOW_HEIGHT: f32 = 800.0;
+/// Taille minimale, celle de l'application Electron.
+const WINDOW_MIN_SIZE: (f32, f32) = (800.0, 520.0);
 
 /// Sous Linux, GPUI bascule en mode headless s'il ne trouve aucun serveur d'affichage, puis attend
 /// indéfiniment sans ouvrir de fenêtre : on refuse de démarrer plutôt que de rester muet.
@@ -117,6 +124,7 @@ fn main() -> ExitCode {
 
     // Mode démo : ni runtime réseau, ni dossier de données, ni client Matrix.
     let mut preferences = domain::Settings::default();
+    let mut guard = None;
     let bridge = if demo {
         None
     } else {
@@ -124,6 +132,16 @@ fn main() -> ExitCode {
             eprintln!("{APP_TITLE} : dossier de données utilisateur introuvable.");
             return ExitCode::FAILURE;
         };
+        // Deux processus sur le même dossier se disputeraient le store de la session.
+        match instance::claim(&data_dir) {
+            Ok(Instance::First(claimed)) => guard = Some(claimed),
+            Ok(Instance::AlreadyRunning(woken)) => {
+                let what = if woken { "sa fenêtre est demandée au premier plan" } else { "elle ne répond pas" };
+                eprintln!("{APP_TITLE} : déjà lancée ; {what}.");
+                return if woken { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
+            Err(err) => eprintln!("{APP_TITLE} : instance unique non garantie : {err}"),
+        }
         preferences = settings::load(&data_dir);
         match tokio::runtime::Runtime::new() {
             Ok(runtime) => Some(Bridge::new(Arc::new(runtime), data_dir, preferences.persist_session)),
@@ -138,30 +156,36 @@ fn main() -> ExitCode {
     let failed_in_app = Arc::clone(&failed);
 
     let closing = bridge.clone();
-    gpui_kit::application().run(move |cx| {
+    let (focus_tx, mut focus_requests) = tokio::sync::mpsc::unbounded_channel();
+    let _instance_lock = guard.map(|guard| guard.listen(move || {
+        let _ = focus_tx.send(());
+    }));
+
+    // Icônes de la barre de titre : sans ces ressources, ses boutons seraient invisibles.
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         ui::settings::apply(preferences, cx);
 
         let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(APP_TITLE.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
+            window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
+            app_id: Some(APP_ID.to_owned()),
+            ..WindowFrame::window_options(APP_TITLE)
         };
+        cx.set_app_identity(APP_ID, APP_TITLE);
 
         let opened = match bridge {
             Some(bridge) => gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| AppRoot::new(bridge, window, cx))
+                let root = cx.new(|cx| AppRoot::new(bridge, window, cx));
+                cx.new(|cx| WindowFrame::new(root, window, cx))
             })
-            .map(|_| ()),
+            .map(|(window, _)| window),
             None if bench_timeline => {
-                gpui_kit::open_window(options, cx, |_, cx| cx.new(ui::TimelineBench::new)).map(|_| ())
+                gpui_kit::open_window(options, cx, |_, cx| cx.new(ui::TimelineBench::new)).map(|(window, _)| window)
             }
             None => gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| {
+                let view = cx.new(|cx| {
                     if demo_reply {
                         MainView::demo_reply(window, cx)
                     } else if demo_settings {
@@ -189,15 +213,25 @@ fn main() -> ExitCode {
                     } else {
                         MainView::demo(window, cx)
                     }
-                })
+                });
+                cx.new(|cx| WindowFrame::new(view, window, cx))
             })
-            .map(|_| ()),
+            .map(|(window, _)| window),
         };
 
-        if let Err(err) = opened {
-            eprintln!("{APP_TITLE} : impossible d'ouvrir la fenêtre : {err:#}");
-            failed_in_app.store(true, Ordering::SeqCst);
-            cx.quit();
+        match opened {
+            Ok(window) => cx
+                .spawn(async move |cx| {
+                    while focus_requests.recv().await.is_some() {
+                        window.update(cx, |_, window, _| window.activate_window()).ok();
+                    }
+                })
+                .detach(),
+            Err(err) => {
+                eprintln!("{APP_TITLE} : impossible d'ouvrir la fenêtre : {err:#}");
+                failed_in_app.store(true, Ordering::SeqCst);
+                cx.quit();
+            }
         }
     });
 

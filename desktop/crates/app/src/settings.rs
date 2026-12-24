@@ -30,7 +30,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("waifu-reglages-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(load(&dir), Settings::default(), "premier lancement");
-        let mut chosen = Settings { theme: ThemeMode::Light, persist_session: false, ..Settings::default() };
+        let mut chosen = Settings { theme: ThemeMode::Light, persist_session: false, notifications: false, ..Settings::default() };
         save(&dir, &chosen).expect("écriture");
         assert_eq!(load(&dir), chosen);
         chosen.theme = ThemeMode::Oled;

@@ -7,8 +7,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use domain::{KeyStatus, Presence, RoomVm};
+use domain::{EventId, IncomingMessage, KeyStatus, Presence, RoomId, RoomVm};
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
+use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation, SyncRoomMessageEvent};
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
+use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, LoopCtrl};
 
 use crate::error::MatrixError;
@@ -27,6 +31,57 @@ pub enum SyncUpdate {
     /// Présence d'un utilisateur (`m.presence`), reçue dans la réponse `/sync` ou lue dans le store au démarrage.
     /// Un message par utilisateur : l'UI ne met à jour que celui-là.
     Presence { user_id: String, state: Presence },
+    /// Message que les règles de notification du compte signalent ; un seul par salon et par réponse (le dernier).
+    Message(IncomingMessage),
+}
+
+/// Messages à signaler dans `response`. Le SDK a déjà appliqué les règles du compte : un salon en sourdine n'y figure pas. Un
+/// message encore indéchiffrable, une modification et mes propres messages sont ignorés.
+async fn incoming_messages(client: &Client, response: &SyncResponse) -> Vec<IncomingMessage> {
+    let mut messages = Vec::new();
+    for (room_id, notifications) in &response.notifications {
+        let last = notifications.iter().rev().find_map(|notification| match &notification.event {
+            RawAnySyncOrStrippedTimelineEvent::Sync(raw) => new_message(raw.deserialize().ok()?),
+            RawAnySyncOrStrippedTimelineEvent::Stripped(_) => None,
+        });
+        let Some(event) = last.filter(|event| Some(&*event.sender) != client.user_id()) else {
+            continue;
+        };
+        let member = match client.get_room(room_id) {
+            Some(room) => room.get_member_no_sync(&event.sender).await.ok().flatten(),
+            None => None,
+        };
+        messages.push(IncomingMessage {
+            room: RoomId::from(room_id.as_str()),
+            event_id: EventId::from(event.event_id.as_str()),
+            sender: member.map_or_else(|| event.sender.localpart().to_owned(), |member| member.name().to_owned()),
+            text: excerpt(&event.content.msgtype),
+        });
+    }
+    messages
+}
+
+fn new_message(event: AnySyncTimelineEvent) -> Option<OriginalSyncRoomMessageEvent> {
+    match event {
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(event)))
+            if !matches!(event.content.relates_to, Some(Relation::Replacement(_))) =>
+        {
+            Some(event)
+        }
+        _ => None,
+    }
+}
+
+/// Texte d'une notification : le corps du message, précédé de sa nature pour un média.
+fn excerpt(message: &MessageType) -> String {
+    let kind = match message {
+        MessageType::Image(_) => "Image",
+        MessageType::Video(_) => "Vidéo",
+        MessageType::Audio(_) => "Audio",
+        MessageType::File(_) => "Fichier",
+        _ => return message.body().to_owned(),
+    };
+    format!("{kind} : {}", message.body())
 }
 
 /// Présences portées par des événements `m.presence` bruts. Un événement illisible est ignoré (jamais d'erreur :
@@ -88,11 +143,13 @@ pub async fn run_sync(client: Client, publish: impl Fn(SyncUpdate)) {
 
     let offline = AtomicBool::new(false);
     let status_announced = AtomicBool::new(false);
+    // La première réponse rattrape ce qui s'est passé application fermée : rien n'y est annoncé.
+    let caught_up = AtomicBool::new(false);
     let result = client
         .sync_with_result_callback(SyncSettings::default(), |response| {
             let client = client.clone();
             let publish = &publish;
-            let (offline, status_announced) = (&offline, &status_announced);
+            let (offline, status_announced, caught_up) = (&offline, &status_announced, &caught_up);
             async move {
                 match response {
                     Ok(response) => {
@@ -102,6 +159,12 @@ pub async fn run_sync(client: Client, publish: impl Fn(SyncUpdate)) {
                             publish(update);
                         }
                         publish(server_snapshot(&client).await);
+                        // Après l'instantané : le nom d'un salon tout juste rejoint est alors connu de l'UI.
+                        if caught_up.swap(true, Ordering::SeqCst) {
+                            for message in incoming_messages(&client, &response).await {
+                                publish(SyncUpdate::Message(message));
+                            }
+                        }
                         if !status_announced.swap(true, Ordering::SeqCst) {
                             // À part : une requête lente ne doit pas retarder les messages.
                             tokio::spawn(async move { crate::profile::announce_status(&client).await });
@@ -218,6 +281,114 @@ mod tests {
         let extra = tokio::time::timeout(Duration::from_secs(4), rx.recv()).await;
         assert!(extra.is_err(), "la coupure ne doit pas être répétée : {extra:?}");
         task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Faux homeserver sur la boucle locale : sert `syncs` l'une après l'autre, puis des réponses vides. Rien ne sort de la machine.
+    fn scripted_server(syncs: Vec<serde_json::Value>) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port local");
+        let url = format!("http://{}", listener.local_addr().expect("adresse"));
+        let syncs = std::sync::Arc::new(std::sync::Mutex::new(syncs.into_iter()));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let syncs = std::sync::Arc::clone(&syncs);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(&stream);
+                    let (mut request, mut length) = (String::new(), 0);
+                    let _ = reader.read_line(&mut request);
+                    for line in reader.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()) {
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let _ = reader.read_exact(&mut vec![0; length]);
+                    let body = if request.contains("/sync") {
+                        syncs.lock().expect("réponses").next().unwrap_or_else(|| {
+                            std::thread::sleep(Duration::from_millis(200));
+                            serde_json::json!({ "next_batch": "fin" })
+                        })
+                    } else if request.contains("/versions") {
+                        serde_json::json!({ "versions": ["v1.1", "v1.11"] })
+                    } else {
+                        serde_json::json!({ "one_time_key_counts": { "signed_curve25519": 50 } })
+                    };
+                    let body = body.to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close", body.len());
+                    let _ = (&stream).write_all(format!("{head}\r\n\r\n{body}").as_bytes());
+                });
+            }
+        });
+        url
+    }
+
+    /// Règles du compte, propres messages, modifications, messages chiffrés illisibles : tout ce qui ne doit rien annoncer, et ce
+    /// qui le doit, à travers une vraie synchronisation du SDK.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_new_readable_messages_allowed_by_the_account_rules_are_announced() {
+        use serde_json::{json, Value};
+        let event = |id: &str, sender: &str, content: Value| {
+            json!({ "type": "m.room.message", "event_id": id, "sender": sender, "origin_server_ts": 1, "content": content })
+        };
+        let text = |id: &str, sender: &str, body: &str| event(id, sender, json!({ "msgtype": "m.text", "body": body }));
+        let room = |events: Vec<Value>| {
+            let member = |user: &str, name: &str| json!({
+                "type": "m.room.member", "state_key": user, "sender": user, "event_id": format!("$m{name}"), "origin_server_ts": 1,
+                "content": { "membership": "join", "displayname": name },
+            });
+            json!({
+                "state": { "events": [member("@alice:localhost", "Alice"), member("@bob:localhost", "Bob"), member("@carol:localhost", "Carol")] },
+                "timeline": { "events": events, "limited": false },
+            })
+        };
+        let mute = json!({ "global": {
+            "override": [{ "rule_id": "!muet:localhost", "default": false, "enabled": true, "actions": [],
+                "conditions": [{ "kind": "event_match", "key": "room_id", "pattern": "!muet:localhost" }] }],
+            "underride": [{ "rule_id": ".m.rule.message", "default": true, "enabled": true, "actions": ["notify"],
+                "conditions": [{ "kind": "event_match", "key": "type", "pattern": "m.room.message" }] },
+                { "rule_id": ".m.rule.encrypted", "default": true, "enabled": true, "actions": ["notify"],
+                "conditions": [{ "kind": "event_match", "key": "type", "pattern": "m.room.encrypted" }] }],
+        } });
+        let edit = json!({ "msgtype": "m.text", "body": "* corrigé", "m.new_content": { "msgtype": "m.text", "body": "corrigé" },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$un" } });
+        let encrypted = json!({ "type": "m.room.encrypted", "event_id": "$secret", "sender": "@bob:localhost", "origin_server_ts": 1,
+            "content": { "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEnAC", "session_id": "inconnue", "sender_key": "k", "device_id": "D" } });
+        let url = scripted_server(vec![
+            json!({ "next_batch": "s1", "account_data": { "events": [{ "type": "m.push_rules", "content": mute }] },
+                "rooms": { "join": { "!un:localhost": room(vec![text("$ancien", "@bob:localhost", "reçu application fermée")]) } } }),
+            json!({ "next_batch": "s2", "rooms": { "join": {
+                "!un:localhost": room(vec![text("$un", "@bob:localhost", "un"), text("$deux", "@carol:localhost", "deux"), event("$edit", "@bob:localhost", edit)]),
+                "!deux:localhost": room(vec![text("$moi", "@alice:localhost", "de moi")]),
+                "!muet:localhost": room(vec![text("$muet", "@bob:localhost", "en sourdine")]),
+                "!chiffre:localhost": room(vec![encrypted]),
+            } } }),
+            json!({ "next_batch": "s3", "rooms": { "join": {
+                "!deux:localhost": room(vec![event("$image", "@bob:localhost", json!({ "msgtype": "m.image", "body": "chat.png", "url": "mxc://localhost/a" }))]),
+            } } }),
+        ]);
+        let dir = temp_dir("sync-notify");
+        seed_store(&dir, &url).await;
+        let (client, _) = resume(&dir).await.expect("reprise").expect("session");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_sync(client, move |update| {
+            let _ = tx.send(update);
+        }));
+        let mut announced = Vec::new();
+        while announced.last().is_none_or(|m: &IncomingMessage| m.event_id.as_str() != "$image") {
+            let update = tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("annonce attendue").expect("canal ouvert");
+            if let SyncUpdate::Message(message) = update {
+                announced.push(message);
+            }
+        }
+        task.abort();
+        let message = |room: &str, id: &str, sender: &str, text: &str| IncomingMessage {
+            room: RoomId::from(room), event_id: EventId::from(id), sender: sender.into(), text: text.into(),
+        };
+        assert_eq!(
+            announced,
+            [message("!un:localhost", "$deux", "Carol", "deux"), message("!deux:localhost", "$image", "Bob", "Image : chat.png")],
+            "un seul par salon, le dernier nouveau message"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
