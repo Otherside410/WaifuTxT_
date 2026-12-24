@@ -1349,3 +1349,31 @@ async fn the_member_list_is_the_one_the_web_client_asks_for() {
     members.sort();
     assert_eq!(members, expected);
 }
+
+/// GH63 — nom, bio et statut écrits par un appareil, relus par un autre du même compte ; le second est ensuite supprimé avec le mot de
+/// passe du compte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn a_profile_change_is_seen_by_another_device_which_can_then_be_deleted() {
+    use domain::{AccountPassword, Presence, ProfileCommand, ProfileUpdate};
+    let (account, _) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let (first, second) = (sign_in(&account, dirs.0.path()).await, sign_in(&account, dirs.1.path()).await);
+    let cache = MediaCache::new();
+    let (name, bio, status) = (unique("nom"), unique("bio"), unique("statut"));
+    for command in [
+        ProfileCommand::SetName(name.clone()),
+        ProfileCommand::SetBio(bio.clone()),
+        ProfileCommand::SetPresence { presence: Presence::Online, status: status.clone() },
+    ] {
+        matrix::run_profile(&first, &cache, command).await.expect("modification");
+    }
+    let Ok(ProfileUpdate::Loaded(profile)) = matrix::run_profile(&second, &cache, ProfileCommand::Load).await else { panic!("profil") };
+    assert_eq!((profile.display_name, profile.bio, profile.status), (name, bio, status));
+
+    let id = second.device_id().expect("appareil").to_string();
+    let password = Some(AccountPassword::new(account.password.clone()));
+    let deleted = matrix::run_profile(&first, &cache, ProfileCommand::DeleteDevice { id: id.clone(), password }).await;
+    let Ok(ProfileUpdate::Devices(devices)) = deleted else { panic!("{deleted:?}") };
+    assert!(devices.iter().any(|device| device.current) && devices.iter().all(|device| device.id != id));
+}

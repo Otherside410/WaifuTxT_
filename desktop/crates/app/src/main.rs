@@ -68,6 +68,8 @@ const DEMO_MARKDOWN_FLAG: &str = "--demo-markdown";
 const DEMO_ROOMS_FLAG: &str = "--demo-rooms";
 /// Démonstration de la vérification d'appareil : comparaison des émojis.
 const DEMO_VERIFICATION_FLAG: &str = "--demo-verification";
+/// Variante : comme `--demo-timeline`, fenêtre « Profil » ouverte sur un compte inventé.
+const DEMO_PROFILE_FLAG: &str = "--demo-profile";
 /// Banc W06 : fait défiler 5 000 messages de démonstration dans une vraie fenêtre, imprime les intervalles entre rendus
 /// (médiane / p95 / max) et le nombre de lignes construites par rendu, puis quitte. Ni réseau, ni client Matrix.
 const BENCH_TIMELINE_FLAG: &str = "--bench-timeline";
@@ -90,6 +92,7 @@ fn main() -> ExitCode {
     let demo_markdown = args.iter().any(|arg| arg == DEMO_MARKDOWN_FLAG);
     let demo_rooms = args.iter().any(|arg| arg == DEMO_ROOMS_FLAG);
     let demo_verification = args.iter().any(|arg| arg == DEMO_VERIFICATION_FLAG);
+    let demo_profile = args.iter().any(|arg| arg == DEMO_PROFILE_FLAG);
     let demo_viewer = args.iter().any(|arg| arg == DEMO_VIEWER_FLAG);
     let demo_media = demo_viewer || args.iter().any(|arg| arg == DEMO_MEDIA_FLAG);
     let demo_send = args.iter().any(|arg| arg == DEMO_SEND_FLAG);
@@ -98,6 +101,7 @@ fn main() -> ExitCode {
         || demo_markdown
         || demo_rooms
         || demo_verification
+        || demo_profile
         || demo_presence
         || demo_picker
         || demo_media
@@ -168,6 +172,8 @@ fn main() -> ExitCode {
                         MainView::demo_rooms(window, cx)
                     } else if demo_verification {
                         MainView::demo_verification(window, cx)
+                    } else if demo_profile {
+                        MainView::demo_profile(window, cx)
                     } else if demo_picker {
                         MainView::demo_picker(window, cx)
                     } else if demo_presence {

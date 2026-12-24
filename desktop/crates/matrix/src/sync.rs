@@ -79,6 +79,7 @@ pub async fn run_sync(client: Client, publish: impl Fn(SyncUpdate)) {
         publish(SyncUpdate::Failed(err.to_string()));
         return;
     }
+    crate::profile::restore_presence(&client).await;
     // Point d'émission initial : AVANT le premier appel réseau.
     publish(local_snapshot(&client).await);
     for update in stored_presence(&client).await {
@@ -86,11 +87,12 @@ pub async fn run_sync(client: Client, publish: impl Fn(SyncUpdate)) {
     }
 
     let offline = AtomicBool::new(false);
+    let status_announced = AtomicBool::new(false);
     let result = client
         .sync_with_result_callback(SyncSettings::default(), |response| {
             let client = client.clone();
             let publish = &publish;
-            let offline = &offline;
+            let (offline, status_announced) = (&offline, &status_announced);
             async move {
                 match response {
                     Ok(response) => {
@@ -100,6 +102,10 @@ pub async fn run_sync(client: Client, publish: impl Fn(SyncUpdate)) {
                             publish(update);
                         }
                         publish(server_snapshot(&client).await);
+                        if !status_announced.swap(true, Ordering::SeqCst) {
+                            // À part : une requête lente ne doit pas retarder les messages.
+                            tokio::spawn(async move { crate::profile::announce_status(&client).await });
+                        }
                     }
                     Err(err) => {
                         // Une seule annonce par coupure : le SDK réessaie en boucle, on ne spamme pas l'UI.

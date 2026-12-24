@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use domain::{
     auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
-    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId, VerificationCommand,
+    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId, VerificationCommand, ProfileCommand, ProfileSection,
+    ProfileUpdate,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -32,6 +33,7 @@ use crate::markup;
 use crate::modal::ModalState;
 use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
 use crate::room_dialog::RoomDialog;
+use crate::profile::{ProfileEvent, ProfileView};
 use crate::theme_gpui::Palette;
 
 mod members;
@@ -182,6 +184,8 @@ pub enum MainEvent {
     LoadMemberCard(UserId),
     /// Trouver ou créer le message direct avec cette personne.
     OpenDirect(UserId),
+    /// Commande de la fenêtre « Profil » ; la réponse revient par [`MainView::finish_profile`].
+    Profile(ProfileCommand),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -416,6 +420,8 @@ pub struct MainView {
     /// Vérification d'appareil et fichiers de clés.
     security: SecurityPanel,
     members: MembersPanel,
+    /// Fenêtre « Profil » ouverte.
+    profile: Option<Entity<ProfileView>>,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -502,6 +508,40 @@ impl MainView {
             marked_read: HashMap::new(),
             security: SecurityPanel::new(window, cx),
             members: MembersPanel::new(window, cx),
+            profile: None,
+        }
+    }
+
+    pub fn open_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| ProfileView::new(window, cx));
+        cx.subscribe_in(&view, window, |this, view, event: &ProfileEvent, window, cx| match event {
+            ProfileEvent::Command(command) if this.demo => {
+                let result = demo::demo_profile(command);
+                view.update(cx, |view, cx| view.finish(command.section(), result, window, cx));
+            }
+            ProfileEvent::Command(command) => cx.emit(MainEvent::Profile(command.clone())),
+            ProfileEvent::SignOut => cx.emit(MainEvent::SignOut),
+            ProfileEvent::Closed => {
+                this.profile = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        view.update(cx, |view, cx| view.load(cx));
+        self.profile = Some(view);
+        cx.notify();
+    }
+
+    /// Réponse à une commande de profil ; sans effet si la fenêtre a été fermée entre-temps.
+    pub fn finish_profile(
+        &mut self,
+        section: ProfileSection,
+        result: Result<ProfileUpdate, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.profile.clone() {
+            view.update(cx, |view, cx| view.finish(section, result, window, cx));
         }
     }
 
@@ -620,6 +660,13 @@ impl MainView {
         let mut view = Self::demo_timeline(window, cx);
         settings::change(|settings| settings.waifu_enabled = true, cx);
         view.open_settings(window, cx);
+        view
+    }
+
+    /// Comme [`MainView::demo_timeline`], fenêtre « Profil » ouverte sur un profil factice.
+    pub fn demo_profile(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        view.open_profile(window, cx);
         view
     }
 
@@ -2881,6 +2928,9 @@ impl Render for MainView {
             }));
 
         let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(self.security_button(cx)).child(
+            Button::new("profile-open").label("Profil").on_click(cx.listener(|this, _, window, cx| this.open_profile(window, cx))),
+        )
+        .child(
             Button::new("settings-open")
                 .label("Paramètres")
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
@@ -2946,5 +2996,6 @@ impl Render for MainView {
             .children(self.message_reader(cx))
             .children(self.security_window(cx))
             .children(self.verification_window(cx))
+            .children(self.profile.clone())
     }
 }

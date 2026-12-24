@@ -248,6 +248,19 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MainEvent::Profile(command) => {
+                let Screen::SignedIn { client, .. } = &this.screen else {
+                    return;
+                };
+                let section = command.section();
+                let receiver = this.bridge.profile(client.clone(), command.clone());
+                let main = main.downgrade();
+                cx.spawn_in(window, async move |_, cx| {
+                    let outcome = receiver.await.unwrap_or_else(|_| Err("tâche interrompue".to_owned()));
+                    main.update_in(cx, |main, window, cx| main.finish_profile(section, outcome, window, cx)).ok();
+                })
+                .detach();
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
