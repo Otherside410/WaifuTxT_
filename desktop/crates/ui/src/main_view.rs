@@ -60,8 +60,13 @@ const SIDEBAR_WIDTH: f32 = 280.0;
 pub const EVENT_ROW_HEIGHT: f32 = 48.0;
 /// Avatar de l'en-tête de groupe.
 const AVATAR_SIZE: f32 = 32.0;
-/// Largeur d'une ligne hors corps : marges (2 × 12), avatar, espace (12) et gouttière de défilement (12).
-const ROW_SIDE_SPACE: f32 = 24.0 + AVATAR_SIZE + 12.0 + 12.0;
+/// Espace entre les colonnes d'une ligne (`gap_3`) et entre le corps et son état (`gap_2`).
+const ROW_GAP: f32 = 12.0;
+const STATUS_GAP: f32 = 8.0;
+/// Largeur d'une ligne hors corps : marges (2 × 12), avatar et espace. Un média retire en plus sa vignette et un espace
+/// ([`MEDIA_SIDE_SPACE`]), une suite de groupe la largeur mesurée de son état.
+const ROW_SIDE_SPACE: f32 = 24.0 + AVATAR_SIZE + ROW_GAP;
+const MEDIA_SIDE_SPACE: f32 = THUMBNAIL_SIDE as f32 + ROW_GAP;
 /// Diamètre de la pastille de présence (hors anneau de 1 px).
 const PRESENCE_DOT: f32 = 8.0;
 /// Échelle typographique de la timeline : corps 13 px, métadonnées 11 px.
@@ -126,14 +131,16 @@ struct RowClip {
 }
 
 impl RowClip {
-    /// `text`, sur une seule ligne, dépasse-t-il la place disponible ?
-    fn cuts(&self, text: &str) -> bool {
-        let Some(available) = self.available else {
-            return false;
-        };
+    /// Largeur de `text` sur une seule ligne, à la taille `size`.
+    fn width(&self, text: &str, size: f32) -> Pixels {
         let text = text.replace('\n', " ");
         let run = TextRun { len: text.len(), font: self.font.clone(), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
-        self.text_system.layout_line(&text, px(BODY_TEXT_SIZE), &[run], None).width > available
+        self.text_system.layout_line(&text, px(size), &[run], None).width
+    }
+
+    /// `text` dépasse-t-il la place du corps, dont on retranche `reserved` (vignette, état) ?
+    fn cuts(&self, text: &str, reserved: Pixels) -> bool {
+        self.available.is_some_and(|available| self.width(text, BODY_TEXT_SIZE) > available - reserved)
     }
 }
 
@@ -2586,7 +2593,15 @@ impl MainView {
         let full_id = event.id.clone();
         // « Voir tout » dès que la ligne ne dit pas tout : mise en forme, retour à la ligne, résumé tronqué ou texte plus large que la place.
         let text_only = event.media.is_none();
-        let cut = (text_only && (needs_full_view(&event.blocks) || preview_is_cut(&event.blocks))) || event.body.trim().contains('\n') || clip.cuts(&body_text);
+        // La place du corps : la ligne moins la vignette d'un média, et moins l'état d'une suite de groupe (affiché à sa droite).
+        let status_width = match (&status, starts_group) {
+            (Some(status), false) => clip.width(status, META_TEXT_SIZE) + px(STATUS_GAP),
+            _ => px(0.0),
+        };
+        let media_width = if event.media.is_some() { px(MEDIA_SIDE_SPACE) } else { px(0.0) };
+        let cut = (text_only && (needs_full_view(&event.blocks) || preview_is_cut(&event.blocks)))
+            || event.body.trim().contains('\n')
+            || clip.cuts(&body_text, media_width + status_width);
         let full_button = (cut && !deleted && !failed && !undecryptable).then(|| {
             div()
                 .id(SharedString::from(format!("full-{index}")))

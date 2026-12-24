@@ -3,10 +3,10 @@
 
 mod common;
 
-use common::open_main;
+use common::open_main_wide;
 use domain::{EventId, EventState, EventVm, MediaKind, MediaStatus, MediaVm, RoomId, TimelineUpdate};
 use gpui_kit::base::Root;
-use gpui_kit::test::{TestQueryExt, TestWindowExt};
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle};
 use ui::{MainView, RoomsState, EVENT_ROW_HEIGHT};
 
@@ -49,18 +49,29 @@ fn photo() -> MediaVm {
 }
 
 fn open_room(cx: &mut TestAppContext, events: Vec<EventVm>) -> Handle {
-    let (handle, view) = open_main(cx, false);
+    open_room_wide(cx, events, 1200.0).0
+}
+
+fn open_room_wide(cx: &mut TestAppContext, events: Vec<EventVm>, width: f32) -> (Handle, Entity<MainView>) {
+    let (handle, view) = open_main_wide(cx, false, width);
     cx.update_window(handle.into(), |_, window, cx| {
         view.update(cx, |view, cx| view.set_rooms(RoomsState::Ready(ui::demo::demo_rooms()), cx));
         window.render_frame(cx);
         window.click("room-1", cx);
+    })
+    .expect("fenêtre");
+    show(cx, handle, &view, events);
+    (handle, view)
+}
+
+fn show(cx: &mut TestAppContext, handle: Handle, view: &Entity<MainView>, events: Vec<EventVm>) {
+    cx.update_window(handle.into(), |_, window, cx| {
         let room = RoomId::from(ui::demo::ROOM_ID);
         view.update(cx, |view: &mut MainView, cx| view.apply_timeline(TimelineUpdate::Events { room, events, at_start: Some(true) }, cx));
         window.render_frame(cx);
     })
     .expect("fenêtre");
     cx.run_until_parked();
-    handle
 }
 
 fn label(cx: &mut TestAppContext, handle: Handle, id: &'static str) -> Option<String> {
@@ -120,8 +131,78 @@ fn rows_keep_their_height(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, _| {
         for row in ["event-0", "event-1", "event-2"] {
             let height = f32::from(window.find(row).bounds().size.height);
-            assert!((height - EVENT_ROW_HEIGHT).abs() < 0.5 || row == "event-2", "{row} : {height}");
+            assert!((height - EVENT_ROW_HEIGHT).abs() < 0.5, "{row} : {height}");
         }
     })
     .expect("fenêtre");
+}
+
+/// Largeur d'un caractère de la police des tests (chasse fixe).
+const CHAR_WIDTH: f32 = 7.8;
+
+/// Place réelle du corps de la ligne 1 (largeur de l'élément rendu) en caractères entiers.
+fn body_capacity(cx: &mut TestAppContext, handle: Handle) -> usize {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        (f32::from(window.find("body-1").bounds().size.width) / CHAR_WIDTH).floor() as usize
+    })
+    .expect("fenêtre")
+}
+
+/// Pour la ligne 1 construite par `build(n)` (corps affiché de `n` caractères) : le bouton doit apparaître exactement quand le corps
+/// dépasse la place réellement laissée par la ligne, à un caractère près (7,8 px) de chaque côté.
+fn the_button_appears_where_the_text_stops_fitting(cx: &mut TestAppContext, width: f32, build: &dyn Fn(usize, usize) -> Vec<EventVm>) {
+    let (handle, _view) = open_room_wide(cx, build(0, 10), width);
+    assert!(label(cx, handle, "full-1").is_none(), "texte très court");
+    let capacity = body_capacity(cx, handle);
+    assert!(capacity > 20, "{capacity}");
+    for (chars, expected) in [(capacity - 1, false), (capacity + 2, true)] {
+        let (handle, _view) = open_room_wide(cx, build(0, chars), width);
+        assert_eq!(label(cx, handle, "full-1").is_some(), expected, "{chars} caractères pour une place de {capacity}");
+    }
+}
+
+fn anchor(version: usize) -> EventVm {
+    msg(&format!("anchor{version}"), 1, "bonjour", None)
+}
+
+#[gpui_kit::test]
+fn the_available_width_matches_the_real_body_of_a_plain_row(cx: &mut TestAppContext) {
+    the_button_appears_where_the_text_stops_fitting(cx, 1200.0, &|version, chars| {
+        vec![anchor(version), msg(&format!("t{version}"), 2, &"m".repeat(chars), None)]
+    });
+}
+
+#[gpui_kit::test]
+fn the_available_width_matches_the_real_body_of_a_media_row(cx: &mut TestAppContext) {
+    // Texte affiché : « légende — résumé » ; la vignette (44 px) et son espace (12 px) ne sont pas à la disposition du corps.
+    let summary = photo().summary().chars().count();
+    the_button_appears_where_the_text_stops_fitting(cx, 1200.0, &|version, chars| {
+        let caption = "m".repeat(chars.saturating_sub(summary + 3).max(1));
+        vec![anchor(version), msg(&format!("t{version}"), 2, &caption, Some(photo()))]
+    });
+}
+
+#[gpui_kit::test]
+fn the_available_width_matches_the_real_body_of_a_group_row_with_a_status(cx: &mut TestAppContext) {
+    // « modifié » s'affiche à droite du corps d'une suite de groupe : sa largeur mesurée n'est pas à la disposition du corps.
+    the_button_appears_where_the_text_stops_fitting(cx, 1200.0, &|version, chars| {
+        let edited = EventVm { edited: true, ..msg(&format!("t{version}"), 2, &"m".repeat(chars), None) };
+        vec![anchor(version), edited]
+    });
+}
+
+#[gpui_kit::test]
+fn a_summary_cut_at_300_characters_gets_the_button_even_when_the_window_is_wide_enough_for_them(cx: &mut TestAppContext) {
+    // 301 caractères mis en forme : 300 + « … » ≈ 2 350 px, qui tiennent dans une fenêtre de 3 600 px.
+    let formatted = |count: usize| format!("**{}**", "m".repeat(count));
+    let handle = open_room_wide(cx, vec![msg("a", 1, &formatted(300), None), msg("b", 2, &formatted(301), None)], 3600.0).0;
+    let body = cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        f32::from(window.find("body-1").bounds().size.width)
+    });
+    assert!(body.expect("fenêtre") > 301.0 * CHAR_WIDTH, "le résumé tient sur la ligne : seule la troncature justifie le bouton");
+    assert!(label(cx, handle, "full-0").is_none(), "300 caractères : résumé complet");
+    assert!(label(cx, handle, "full-1").is_some(), "301 caractères : résumé tronqué à 300");
 }
