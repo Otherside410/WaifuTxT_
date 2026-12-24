@@ -25,6 +25,8 @@ fn msg(tag: &str, sender: &str, avatar: Option<&str>, ts: u64) -> EventVm {
         edited: false,
         read_by: Vec::new(),
         media: None,
+        reply: None,
+        mentions: Vec::new(),
     }
 }
 

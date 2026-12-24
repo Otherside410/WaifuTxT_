@@ -6,23 +6,25 @@
 
 use chrono::{DateTime, Local, TimeZone};
 use domain::{
-    initials, EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RoomId,
-    TimelineUpdate, REDACTED_PLACEHOLDER, UNDECRYPTABLE_PLACEHOLDER,
+    find_mentions, initials, localpart, EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm,
+    ReactionVm, ReplyVm, RoomId, TimelineUpdate, REDACTED_PLACEHOLDER, UNDECRYPTABLE_PLACEHOLDER,
 };
 use futures_util::StreamExt;
 use matrix_sdk::room::edit::EditedContent;
+use matrix_sdk::room::reply::{EnforceThread, Reply};
 use matrix_sdk::ruma::api::client::typing::create_typing_event::{self, v3::{Typing, TypingInfo}};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    AddMentions, MessageType, ReplyWithinThread, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::{EventId as SdkEventId, RoomId as SdkRoomId, UserId as SdkUserId};
 use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo};
-use matrix_sdk::Client;
+use matrix_sdk::{Client, RoomMemberships};
 use matrix_sdk_ui::timeline::{
-    AttachmentConfig, EventSendState, MsgLikeKind, ReactionsByKeyBySender, RoomExt, TimelineDetails, TimelineEventItemId, TimelineItem,
-    TimelineItemContent,
+    AttachmentConfig, EventSendState, EventTimelineItem, InReplyToDetails, MsgLikeContent, MsgLikeKind, Profile, ReactionsByKeyBySender,
+    RoomExt, Timeline, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
@@ -39,8 +41,11 @@ pub const PAGE_SIZE: u16 = 50;
 pub enum TimelineCommand {
     /// Charger une page plus ancienne.
     LoadOlder,
-    /// Envoyer un message texte brut dans le salon (chiffré automatiquement par le SDK si le salon l'est).
+    /// Envoyer un message texte dans le salon (chiffré automatiquement par le SDK si le salon l'est). Les mentions `@alice`
+    /// sont étendues à l'envoi (voir [`outgoing_content`]).
     SendText(String),
+    /// Répondre au message `event_id` (`m.in_reply_to`), avec les mêmes mentions que [`Self::SendText`].
+    Reply { event_id: String, body: String },
     /// Modifier le message d'identifiant d'événement `event_id` (`Timeline::edit`).
     Edit { event_id: String, body: String },
     /// Supprimer (redacter) le message `event_id` (`Timeline::redact`).
@@ -303,8 +308,121 @@ fn avatar_key(mxc: &str) -> String {
     domain::avatar_key(mxc)
 }
 
-fn localpart(user_id: &str) -> &str {
-    user_id.trim_start_matches('@').split(':').next().unwrap_or(user_id)
+/// Contenu à envoyer pour la saisie `text`. Sans mention : texte brut. Avec mentions : `body` porte les identifiants
+/// complets (ce que lit le client web), `formatted_body` un lien `matrix.to` par mention (ce qu'Element affiche en pastille)
+/// et `m.mentions` la liste des utilisateurs à notifier — jamais moi (`own`), comme l'exige la spécification.
+fn outgoing_content(text: &str, members: &[MemberVm], own: Option<&SdkUserId>) -> RoomMessageEventContentWithoutRelation {
+    let (mut body, mut html) = (String::new(), String::new());
+    let mut mentioned = Vec::new();
+    let mut copied = 0;
+    for mention in find_mentions(text, members) {
+        let Ok(user) = SdkUserId::parse(&mention.user_id) else {
+            continue;
+        };
+        let before = &text[copied..mention.range.start];
+        body.push_str(before);
+        body.push_str(user.as_str());
+        html.push_str(&escape_html(before));
+        let label = mention.name.as_deref().unwrap_or(user.as_str());
+        html.push_str(&format!("<a href=\"{}\">{}</a>", user.matrix_to_uri(), escape_html(label)));
+        copied = mention.range.end;
+        mentioned.push(user);
+    }
+    if mentioned.is_empty() {
+        return RoomMessageEventContentWithoutRelation::text_plain(text);
+    }
+    body.push_str(&text[copied..]);
+    html.push_str(&escape_html(&text[copied..]));
+    mentioned.retain(|user| Some(&**user) != own);
+    RoomMessageEventContentWithoutRelation::text_html(body, html).add_mentions(Mentions::with_user_ids(mentioned))
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\n', "<br>")
+}
+
+/// Met en file une réponse à `event_id`. Dans un fil, la réponse y reste et vise bien ce message (pas un simple repli).
+async fn send_reply(timeline: &Timeline, event_id: &str, content: RoomMessageEventContentWithoutRelation) -> Result<(), String> {
+    let event_id = SdkEventId::parse(event_id).map_err(|_| "identifiant de message invalide".to_owned())?;
+    let in_thread = timeline
+        .item_by_event_id(&event_id)
+        .await
+        .is_some_and(|item| item.content().as_msglike().is_some_and(|content| content.thread_root.is_some()));
+    let enforce_thread =
+        if in_thread { EnforceThread::Threaded(ReplyWithinThread::Yes) } else { EnforceThread::MaybeThreaded };
+    let reply = Reply { event_id, enforce_thread, add_mentions: AddMentions::Yes };
+    let content = timeline.room().make_reply_event(content, reply).await.map_err(|err| err.to_string())?;
+    timeline.send(content.into()).await.map(|_| ()).map_err(|err| err.to_string())
+}
+
+/// Membres joints connus du store local (aucun accès réseau), triés par nom.
+async fn joined_members(room: &matrix_sdk::Room) -> Vec<MemberVm> {
+    let mut members: Vec<MemberVm> = room
+        .members_no_sync(RoomMemberships::JOIN)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|member| MemberVm {
+            user_id: member.user_id().to_string(),
+            name: member
+                .display_name()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| localpart(member.user_id().as_str()))
+                .to_owned(),
+        })
+        .collect();
+    members.sort_by_cached_key(|member| (member.name.to_lowercase(), member.user_id.clone()));
+    members
+}
+
+/// Nombre de changements de membres visibles dans la timeline : quand il bouge, la liste des membres est relue.
+fn membership_changes<'a>(items: impl IntoIterator<Item = &'a std::sync::Arc<TimelineItem>>) -> usize {
+    let is_change = |content: &TimelineItemContent| {
+        matches!(content, TimelineItemContent::MembershipChange(_) | TimelineItemContent::ProfileChange(_))
+    };
+    items.into_iter().filter(|item| item.as_event().is_some_and(|event| is_change(event.content()))).count()
+}
+
+/// Message cité par `content`, tel que le SDK le connaît.
+fn reply_vm(details: &InReplyToDetails) -> ReplyVm {
+    let event_id = EventId::from(details.event_id.as_str());
+    let TimelineDetails::Ready(quoted) = &details.event else {
+        return ReplyVm { event_id, sender_name: None, body: None };
+    };
+    let sender_name = display_name(&quoted.sender_profile, &quoted.sender);
+    let body = quoted.content.as_msglike().and_then(|content| match &content.kind {
+        MsgLikeKind::Message(message) => Some(message.body().to_owned()),
+        MsgLikeKind::Redacted => Some(REDACTED_PLACEHOLDER.to_owned()),
+        MsgLikeKind::UnableToDecrypt(_) => Some(UNDECRYPTABLE_PLACEHOLDER.to_owned()),
+        _ => None,
+    });
+    ReplyVm { event_id, sender_name: Some(sender_name), body }
+}
+
+/// Dans un fil, chaque message porte un `m.in_reply_to` de repli pour les clients sans fils : ce n'est pas une réponse,
+/// sauf `is_falling_back: false` (même règle que le client web).
+fn is_genuine_reply(in_thread: bool, event_json: Option<&serde_json::Value>) -> bool {
+    !in_thread || event_json.is_none_or(|json| json["content"]["m.relates_to"]["is_falling_back"] == false)
+}
+
+/// Citation à afficher pour `event`, s'il est une vraie réponse.
+fn reply_of<'a>(event: &EventTimelineItem, content: &'a MsgLikeContent) -> Option<&'a InReplyToDetails> {
+    let details = content.in_reply_to.as_ref()?;
+    let in_thread = content.thread_root.is_some();
+    let json = event.original_json().filter(|_| in_thread).and_then(|raw| serde_json::from_str(raw.json().get()).ok());
+    is_genuine_reply(in_thread, json.as_ref()).then_some(details)
+}
+
+/// Réponses confirmées dont le message cité n'est pas chargé : le SDK ne va le chercher que sur demande.
+fn missing_quotes<'a>(items: impl IntoIterator<Item = &'a std::sync::Arc<TimelineItem>>) -> Vec<matrix_sdk::ruma::OwnedEventId> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let event = item.as_event().filter(|event| !event.is_local_echo())?;
+            let details = reply_of(event, event.content().as_msglike()?)?;
+            matches!(details.event, TimelineDetails::Unavailable).then(|| event.event_id().map(ToOwned::to_owned))?
+        })
+        .collect()
 }
 
 /// Noms courts (triés) de ceux qui ont lu un message : tous les accusés posés dessus, sauf le mien et celui
@@ -360,6 +478,16 @@ fn snapshot_reactions<'a>(
         .collect()
 }
 
+/// Nom d'affichage d'un expéditeur, ou sa partie locale si son profil est vide ou inconnu.
+fn display_name(profile: &TimelineDetails<Profile>, sender: &SdkUserId) -> String {
+    match profile {
+        TimelineDetails::Ready(profile) => profile.display_name.clone(),
+        _ => None,
+    }
+    .filter(|name| !name.trim().is_empty())
+    .unwrap_or_else(|| localpart(sender.as_str()).to_owned())
+}
+
 /// Convertit un élément du SDK ; `None` pour ce qui n'est pas un message (séparateurs, changements
 /// d'état, appartenance…).
 fn to_event_vm(
@@ -373,9 +501,11 @@ fn to_event_vm(
     };
     let mut edited = false;
     let mut media: Option<MediaVm> = None;
+    let mut mentions = Vec::new();
     let (body, mut state) = match &content.kind {
         MsgLikeKind::Message(message) => {
             edited = message.is_edited();
+            mentions = message.mentions().iter().flat_map(|m| &m.user_ids).map(ToString::to_string).collect();
             let (text, vm) = message_content(message.msgtype(), requests);
             media = vm;
             (text, EventState::Normal)
@@ -428,12 +558,7 @@ fn to_event_vm(
             declared_size: None,
         });
     }
-    let sender_name = match event.sender_profile() {
-        TimelineDetails::Ready(profile) => profile.display_name.clone(),
-        _ => None,
-    }
-    .filter(|name| !name.trim().is_empty())
-    .unwrap_or_else(|| localpart(event.sender().as_str()).to_owned());
+    let sender_name = display_name(event.sender_profile(), event.sender());
     let timestamp_ms = u64::from(event.timestamp().0);
     // Id d'événement réel : seulement une fois confirmé (jamais sur un écho local).
     let event_id = if event.is_local_echo() {
@@ -459,6 +584,8 @@ fn to_event_vm(
         edited,
         read_by,
         media,
+        reply: reply_of(event, content).map(reply_vm),
+        mentions,
     })
 }
 
@@ -483,6 +610,14 @@ pub async fn run_timeline(
     let fail = |message: String| publish(TimelineUpdate::Failed { room: room.clone(), message });
     let send_failed = |text: String, message: String| {
         publish(TimelineUpdate::SendFailed { room: room.clone(), text, message })
+    };
+    let reply_failed = |event_id: String, text: String, message: String| {
+        publish(TimelineUpdate::ReplyFailed {
+            room: room.clone(),
+            event_id: EventId::from(event_id.as_str()),
+            text,
+            message,
+        })
     };
     let edit_failed = |event_id: String, text: String, message: String| {
         publish(TimelineUpdate::EditFailed {
@@ -529,7 +664,14 @@ pub async fn run_timeline(
     let own_user = client.user_id().map(ToOwned::to_owned);
     let (media_tx, mut media_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut fetcher = ImageFetcher::new(client.clone(), media_cache, media_tx);
-    // Instantané → événements affichables + téléchargement des images nouvellement vues.
+    let timeline = match sdk_room.timeline().await {
+        Ok(timeline) => std::sync::Arc::new(timeline),
+        Err(err) => return fail(MatrixError::Other(err.to_string()).to_string()),
+    };
+    // Requêtes de fond (membres, messages cités) : elles s'arrêtent avec la timeline.
+    let mut background = JoinSet::new();
+    let mut quotes_requested = std::collections::HashSet::new();
+    // Instantané → événements affichables + téléchargement des images et des messages cités nouvellement vus.
     macro_rules! emit {
         ($items:expr, $at_start:expr) => {{
             let items = $items;
@@ -538,13 +680,34 @@ pub async fn run_timeline(
             fetcher.request(requests);
             events(vms, $at_start);
             publish(TimelineUpdate::Reactions { room: room.clone(), reactions });
+            let mut quotes = missing_quotes(items.iter());
+            quotes.retain(|id| quotes_requested.insert(id.clone()));
+            if !quotes.is_empty() {
+                let timeline = std::sync::Arc::clone(&timeline);
+                background.spawn(async move {
+                    // Une à la fois ; le résultat (ou l'échec : citation sans aperçu) revient par le flux.
+                    for id in quotes {
+                        let _ = timeline.fetch_details_for_event(&id).await;
+                    }
+                });
+            }
         }};
     }
     let (_typing_guard, mut typing_rx) = sdk_room.subscribe_to_typing_notifications();
-    let timeline = match sdk_room.timeline().await {
-        Ok(timeline) => timeline,
-        Err(err) => return fail(MatrixError::Other(err.to_string()).to_string()),
-    };
+    // Membres : ceux du store tout de suite, puis la liste complète demandée au serveur en tâche de fond.
+    let mut members = joined_members(&sdk_room).await;
+    publish(TimelineUpdate::Members { room: room.clone(), members: members.clone() });
+    let (members_tx, mut members_rx) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let (sdk_room, members_tx) = (sdk_room.clone(), members_tx.clone());
+        background.spawn(async move {
+            // Échec : on garde les membres du store.
+            if sdk_room.sync_members().await.is_ok() {
+                let _ = members_tx.send(());
+            }
+        });
+    }
+    let mut changes_seen = 0;
 
     let (initial, stream) = timeline.subscribe().await;
     let mut stream = Box::pin(stream);
@@ -561,7 +724,20 @@ pub async fn run_timeline(
                 if batch.is_none() {
                     return fail("Timeline interrompue.".to_owned());
                 }
-                emit!(timeline.items().await, None);
+                let items = timeline.items().await;
+                let changes = membership_changes(items.iter());
+                if changes != changes_seen {
+                    changes_seen = changes;
+                    let _ = members_tx.send(());
+                }
+                emit!(items, None);
+            }
+            Some(()) = members_rx.recv() => {
+                let current = joined_members(&sdk_room).await;
+                if current != members {
+                    members = current;
+                    publish(TimelineUpdate::Members { room: room.clone(), members: members.clone() });
+                }
             }
             Some((key, payload)) = media_rx.recv() => {
                 publish(TimelineUpdate::Media { room: room.clone(), key, payload });
@@ -579,9 +755,8 @@ pub async fn run_timeline(
                 Some(TimelineCommand::Edit { event_id, body }) => {
                     let result = match <&SdkEventId>::try_from(event_id.as_str()) {
                         Ok(id) => {
-                            let content = EditedContent::RoomMessage(
-                                RoomMessageEventContentWithoutRelation::text_plain(body.clone()),
-                            );
+                            let content =
+                                EditedContent::RoomMessage(outgoing_content(&body, &members, own_user.as_deref()));
                             timeline
                                 .edit(&TimelineEventItemId::EventId(id.to_owned()), content)
                                 .await
@@ -645,9 +820,15 @@ pub async fn run_timeline(
                 None => return,
                 Some(TimelineCommand::SendText(body)) => {
                     // La file d'envoi du SDK chiffre si besoin ; l'écho local arrive par le flux.
-                    let content = RoomMessageEventContent::text_plain(body.clone());
+                    let content = RoomMessageEventContent::from(outgoing_content(&body, &members, own_user.as_deref()));
                     if let Err(err) = timeline.send(content.into()).await {
                         send_failed(body, format!("Envoi impossible : {err}"));
+                    }
+                }
+                Some(TimelineCommand::Reply { event_id, body }) => {
+                    let content = outgoing_content(&body, &members, own_user.as_deref());
+                    if let Err(err) = send_reply(&timeline, &event_id, content).await {
+                        reply_failed(event_id, body, format!("Réponse impossible : {err}"));
                     }
                 }
                 Some(TimelineCommand::LoadOlder) => {
@@ -906,5 +1087,80 @@ mod tests {
             let (body, media) = message_content(&element_media("m.image", "chat.png", filename), &mut Vec::new());
             assert_eq!((body.as_str(), media.expect("média").filename.as_str()), ("chat.png", "chat.png"));
         }
+    }
+
+    fn members() -> Vec<MemberVm> {
+        [("@alice:localhost", "Alice <3"), ("@bob:localhost", "Bob")]
+            .map(|(user_id, name)| MemberVm { user_id: user_id.into(), name: name.into() })
+            .into()
+    }
+
+    fn sent_json(text: &str, own: &str) -> serde_json::Value {
+        serde_json::to_value(outgoing_content(text, &members(), Some(&user(own)))).expect("json")
+    }
+
+    #[test]
+    fn a_mention_is_sent_with_the_full_id_a_matrix_to_link_and_the_user_to_notify() {
+        assert_eq!(
+            sent_json("Salut @alice, 1 < 2\n& voilà", "@bob:localhost"),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "Salut @alice:localhost, 1 < 2\n& voilà",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "Salut <a href=\"https://matrix.to/#/@alice:localhost\">Alice &lt;3</a>, 1 &lt; 2<br>&amp; voilà",
+                "m.mentions": { "user_ids": ["@alice:localhost"] },
+            })
+        );
+    }
+
+    #[test]
+    fn editing_a_sent_mention_does_not_expand_it_twice() {
+        let first = sent_json("@alice et @bob", "@carol:localhost");
+        assert_eq!(first["m.mentions"]["user_ids"], serde_json::json!(["@alice:localhost", "@bob:localhost"]));
+        assert_eq!(sent_json(first["body"].as_str().expect("body"), "@carol:localhost"), first);
+    }
+
+    #[test]
+    fn a_text_without_mention_stays_plain_and_i_never_notify_myself() {
+        assert_eq!(
+            sent_json("a@alice.org <b> @inconnu", "@bob:localhost"),
+            serde_json::json!({ "msgtype": "m.text", "body": "a@alice.org <b> @inconnu" })
+        );
+        let mine = sent_json("@bob", "@bob:localhost");
+        assert!(mine["formatted_body"].is_string());
+        assert_eq!(mine["m.mentions"], serde_json::json!({}));
+    }
+
+    /// Même construction que le SDK (`Room::make_reply_event`), qui exige un salon réel : la forme sur le fil est celle que
+    /// lisent Element et le client web, `m.relates_to` → `m.in_reply_to` → `event_id`.
+    #[test]
+    fn a_reply_carries_the_in_reply_to_relation_and_keeps_the_mentions() {
+        use matrix_sdk::ruma::events::room::message::{ForwardThread, ReplyMetadata};
+        let (target, carol) = (SdkEventId::parse("$cible").expect("id"), user("@carol:localhost"));
+        let content = outgoing_content("@alice oui", &members(), Some(&user("@bob:localhost"))).make_reply_to(
+            ReplyMetadata::new(&target, &carol, None),
+            ForwardThread::Yes,
+            AddMentions::Yes,
+        );
+        let json = serde_json::to_value(content).expect("json");
+        assert_eq!(json["m.relates_to"], serde_json::json!({ "m.in_reply_to": { "event_id": "$cible" } }));
+        assert_eq!(json["m.mentions"]["user_ids"], serde_json::json!(["@alice:localhost", "@carol:localhost"]));
+        assert_eq!(json["body"], "@alice:localhost oui", "pas de citation recopiée dans le corps");
+    }
+
+    #[test]
+    fn an_unloaded_quote_keeps_only_its_target() {
+        let details = InReplyToDetails { event_id: SdkEventId::parse("$cible").expect("id"), event: TimelineDetails::Unavailable };
+        assert_eq!(reply_vm(&details), ReplyVm { event_id: EventId::from("$cible"), sender_name: None, body: None });
+    }
+
+    #[test]
+    fn the_thread_fallback_is_not_a_reply() {
+        let json = |relation: serde_json::Value| serde_json::json!({ "content": { "m.relates_to": relation } });
+        assert!(is_genuine_reply(false, None), "hors fil");
+        assert!(is_genuine_reply(true, Some(&json(serde_json::json!({ "is_falling_back": false })))));
+        assert!(!is_genuine_reply(true, Some(&json(serde_json::json!({ "is_falling_back": true })))));
+        assert!(!is_genuine_reply(true, Some(&json(serde_json::json!({})))), "absent : repli, comme le client web");
+        assert!(is_genuine_reply(true, None), "écho local : seule une vraie réponse part d'ici dans un fil");
     }
 }

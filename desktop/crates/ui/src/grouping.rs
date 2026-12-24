@@ -20,12 +20,14 @@ pub enum GroupPosition {
 ///
 /// Nouveau groupe si : pas de message précédent, expéditeur différent (nom **et** « envoyé par moi » : les
 /// événements n'ont pas d'identifiant d'expéditeur), écart > 5 min (ou horloge qui recule), changement de jour.
+/// Une réponse ouvre toujours un groupe : le message cité s'affiche sur la ligne d'en-tête.
 /// Le jour est calculé en UTC sur `timestamp_ms` : la couche Matrix ne fournit que l'heure locale déjà formatée.
 pub fn starts_group(previous: Option<&EventVm>, current: &EventVm) -> bool {
     let Some(prev) = previous else { return true };
     prev.sender_name != current.sender_name
         || prev.sender_id != current.sender_id
         || prev.is_own != current.is_own
+        || current.reply.is_some()
         || current.timestamp_ms.checked_sub(prev.timestamp_ms).is_none_or(|gap| gap > GROUP_WINDOW_MS)
         || prev.timestamp_ms / DAY_MS != current.timestamp_ms / DAY_MS
 }
@@ -112,6 +114,8 @@ mod tests {
             edited: false,
             read_by: Vec::new(),
             media: None,
+            reply: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -120,6 +124,13 @@ mod tests {
     #[test]
     fn an_empty_list_has_no_group() {
         assert!(group_events(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_reply_opens_a_group_and_the_next_message_continues_it() {
+        let mut reply = ev("Alice", false, T0 + 1000);
+        reply.reply = Some(domain::ReplyVm { event_id: EventId::from("$cible"), sender_name: None, body: None });
+        assert_eq!(group_events(&[ev("Alice", false, T0), reply, ev("Alice", false, T0 + 2000)]), vec![Start, Start, Continue]);
     }
 
     #[test]

@@ -76,6 +76,23 @@ impl AppRoot {
                     main.update(cx, |main, cx| main.apply_timeline(update, cx));
                 }
             }
+            MainEvent::Reply { room, event_id, body } => {
+                let queued = this.with_timeline(|t| {
+                    t.command(TimelineCommand::Reply {
+                        event_id: event_id.to_string(),
+                        body: body.clone(),
+                    })
+                });
+                if queued != Some(true) {
+                    let update = TimelineUpdate::ReplyFailed {
+                        room: room.clone(),
+                        event_id: event_id.clone(),
+                        text: body.clone(),
+                        message: "Réponse impossible : la conversation n'est pas prête.".to_owned(),
+                    };
+                    main.update(cx, |main, cx| main.apply_timeline(update, cx));
+                }
+            }
             MainEvent::EditText { room, event_id, body } => {
                 let queued = this.with_timeline(|t| {
                     t.command(TimelineCommand::Edit {

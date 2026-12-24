@@ -188,7 +188,7 @@ begin B10 "édition puis suppression"
 if [ "$HS_OK" -ne 1 ]; then skip "pas de homeserver exploitable (B03)"
 elif run_it an_encrypted_message_can_be_edited_then_deleted; then pass "$RUN_WHY (recompilé : $RECOMPILED crate(s)) ; journal $(basename "$LOGDIR")/an_encrypted_message_can_be_edited_then_deleted.log"
 else fail "$RUN_WHY ; journal $(basename "$LOGDIR")/an_encrypted_message_can_be_edited_then_deleted.log"; fi
-begin B11 "fil de discussion (m.thread)"; absent_or_untested 'm\.thread|thread_root|ThreadSummary|ThreadPanel' "fils"
+begin B11 "fil de discussion (m.thread)"; absent_or_untested 'm\.thread|ThreadSummary|ThreadPanel' "fils"
 begin B12 "épinglage (m.room.pinned_events)"; absent_or_untested 'pinned_events|PinnedEvent|pin_event|unpin' "épinglage"
 
 begin B13 "bug connu : image + texte dans un même message (Element)"

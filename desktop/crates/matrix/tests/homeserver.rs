@@ -247,7 +247,9 @@ impl Timeline {
                 self.media.insert(key, bytes);
             }
             TimelineUpdate::Failed { message, .. } => panic!("timeline en échec : {message}"),
-            TimelineUpdate::SendFailed { message, .. } | TimelineUpdate::AttachmentFailed { message, .. } => {
+            TimelineUpdate::SendFailed { message, .. }
+            | TimelineUpdate::ReplyFailed { message, .. }
+            | TimelineUpdate::AttachmentFailed { message, .. } => {
                 panic!("envoi en échec : {message}")
             }
             _ => {}
@@ -689,8 +691,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Deux comptes, un salon chiffré, leurs boucles de synchronisation et leurs timelines.
 struct Pair {
-    /// Gardé en vie (le store se referme à la libération du client) mais jamais relu.
-    _alice: Client,
+    /// Gardé en vie : le store se referme à la libération du client.
+    alice: Client,
     bob: Client,
     room: OwnedRoomId,
     alice_sync: Sync,
@@ -708,7 +710,7 @@ impl Pair {
         let room = encrypted_room(&alice, &bob).await;
         let (alice_sync, bob_sync) = (Sync::start(&alice), Sync::start(&bob));
         let (alice_tl, bob_tl) = (Timeline::start(&alice, &room), Timeline::start(&bob, &room));
-        Self { _alice: alice, bob, room, alice_sync, bob_sync, alice_tl, bob_tl, _dirs: dirs }
+        Self { alice, bob, room, alice_sync, bob_sync, alice_tl, bob_tl, _dirs: dirs }
     }
 
     /// `alice` envoie `text` ; renvoie son identifiant d'événement, une fois l'écho confirmé par le serveur.
@@ -1124,4 +1126,45 @@ async fn the_recovery_key_alone_unlocks_an_earlier_message_on_a_new_device() {
 #[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
 async fn the_recovery_key_with_an_explicit_key_download_unlocks_an_earlier_message() {
     recovery_scenario(true).await;
+}
+
+/// T14 — réponse et mention (GH57) : bob répond au message d'alice en écrivant « @alice ». Chez alice, la réponse désigne son
+///       message (auteur et texte cités) et la mentionne ; sur le fil, la relation est `m.in_reply_to` ; dans le contenu
+///       déchiffré, `m.mentions` et le lien `matrix.to` sont ceux que lisent Element et le client web.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn a_reply_with_a_mention_reaches_the_other_member_with_its_quote() {
+    let mut pair = Pair::start().await;
+    let (question, answer) = (unique("question"), unique("reponse"));
+    let question_id = pair.alice_says(&question).await;
+    pair.bob_tl.until_events("la question chez bob", |events| has_text(events, &question)).await;
+
+    let alice_id = pair.alice.user_id().expect("alice").to_string();
+    let typed = format!("@{} {answer}", domain::localpart(&alice_id));
+    let expected = format!("{alice_id} {answer}");
+    pair.bob_tl.send(TimelineCommand::Reply { event_id: question_id.clone(), body: typed });
+
+    let seen = pair.alice_tl.until_events("la réponse chez alice", |events| has_text(events, &expected)).await;
+    let event = decrypted(&seen, &expected);
+    let quoted = event.reply.as_ref().expect("la réponse désigne le message cité");
+    assert_eq!(quoted.event_id.as_str(), question_id);
+    assert_eq!(quoted.body.as_deref(), Some(question.as_str()));
+    assert_eq!(event.mentions, std::slice::from_ref(&alice_id));
+    let answer_id = event.event_id.clone().expect("identifiant de la réponse");
+
+    // Sur le fil : la relation reste en clair, le texte non.
+    let wire = raw_messages(&pair.bob, &pair.room).await;
+    let sent = wire["chunk"].as_array().expect("chunk").iter().find(|e| e["event_id"] == answer_id.as_str()).expect("réponse sur le fil");
+    assert_eq!(sent["content"]["m.relates_to"]["m.in_reply_to"]["event_id"], question_id.as_str());
+    assert!(!wire.to_string().contains(&answer), "aucun texte en clair sur le serveur");
+
+    // Contenu déchiffré.
+    let room = pair.alice.get_room(&pair.room).expect("salon d'alice");
+    let id = matrix_sdk::ruma::EventId::parse(answer_id.as_str()).expect("identifiant valide");
+    let raw = room.event(&id, None).await.expect("réponse déchiffrée").into_raw();
+    let json: serde_json::Value = serde_json::from_str(raw.json().get()).expect("json");
+    assert_eq!(json["content"]["m.mentions"]["user_ids"], serde_json::json!([alice_id]));
+    let html = json["content"]["formatted_body"].as_str().expect("formatted_body");
+    assert!(html.contains(&format!("https://matrix.to/#/{alice_id}")), "{html}");
+    pair.stop().await;
 }

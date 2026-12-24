@@ -5,10 +5,12 @@ use std::cell::RefCell;
 use std::fmt;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use domain::{
-    avatar_key, Presence,
+    auto_capital, avatar_key, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
+    MemberVm, Presence, ReplyVm, RichText, SpanKind,
     last_read_marker, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -16,7 +18,9 @@ use domain::{
     QUICK_EMOJIS, THUMBNAIL_SIDE, TYPING_IDLE_MS,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -64,7 +68,7 @@ const COMPOSER_PLACEHOLDER: &str = "Écrire un message…";
 const COMPOSER_HINT: &str = "Entrée : envoyer · Maj+Entrée : saut de ligne";
 
 /// En-tête d'une ligne de message : ouvre-t-elle un groupe, et la photo de l'expéditeur si ses octets sont en cache.
-struct RowHead {
+struct RowHead<'a> {
     starts_group: bool,
     avatar: Option<Arc<Image>>,
     /// Présence de l'expéditeur : pastille sur l'avatar sauf si `Unknown`.
@@ -73,6 +77,16 @@ struct RowHead {
     reactions: Vec<ReactionVm>,
     /// Le sélecteur d'émojis de ce message est ouvert, avec les récents de la session et le focus du panneau.
     picker: Option<PickerRender>,
+    /// « Réponse à Alice : aperçu », sur la ligne d'en-tête.
+    reply: Option<String>,
+    /// Membres du salon, pour reconnaître les mentions du corps.
+    members: &'a [MemberVm],
+}
+
+/// Autocomplétion `@` ouverte : membres proposés et ligne active.
+struct MentionPopup {
+    items: Vec<MemberVm>,
+    index: usize,
 }
 
 /// Ce qu'il faut pour dessiner le sélecteur rapide d'un message.
@@ -122,6 +136,8 @@ pub enum MainEvent {
     LoadOlder(RoomId),
     /// Envoyer `body` (texte déjà validé, non vide) dans `room`.
     SendText { room: RoomId, body: String },
+    /// Répondre `body` au message `event_id`.
+    Reply { room: RoomId, event_id: EventId, body: String },
     /// Remplacer le texte du message `event_id` par `body`.
     EditText { room: RoomId, event_id: EventId, body: String },
     /// Supprimer (redacter) le message `event_id`.
@@ -200,6 +216,57 @@ impl MediaRender {
     }
 }
 
+/// « Réponse à Alice : aperçu » ; l'auteur et le texte manquent si le message cité n'est pas chargé.
+fn reply_label(sender: Option<&str>, body: Option<&str>, members: &[MemberVm]) -> String {
+    let sender = sender.unwrap_or("un message");
+    match body {
+        Some(body) => format!("Réponse à {sender} : {}", quote_preview(&rich_text(body, members, &[]).text)),
+        None => format!("Réponse à {sender}"),
+    }
+}
+
+/// Corps d'un message : liens cliquables (ouverts dans le navigateur du système) et mentions mises en valeur.
+fn rich_body(id: &EventId, rich: RichText, p: &Palette) -> AnyElement {
+    let RichText { text, spans } = rich;
+    let styles: Vec<(Range<usize>, HighlightStyle)> = spans
+        .iter()
+        .map(|(range, kind)| {
+            let style = match kind {
+                SpanKind::Link(_) => HighlightStyle {
+                    color: Some(p.link),
+                    underline: Some(UnderlineStyle { thickness: px(1.0), ..Default::default() }),
+                    ..Default::default()
+                },
+                SpanKind::Mention(_) => HighlightStyle {
+                    color: Some(p.mention),
+                    background_color: Some(p.mention_bg),
+                    ..Default::default()
+                },
+            };
+            (range.clone(), style)
+        })
+        .collect();
+    let (ranges, urls): (Vec<_>, Vec<_>) = spans
+        .into_iter()
+        .filter_map(|(range, kind)| match kind {
+            SpanKind::Link(url) => Some((range, url)),
+            SpanKind::Mention(_) => None,
+        })
+        .unzip();
+    let styled = StyledText::new(text).with_highlights(styles);
+    if urls.is_empty() {
+        return styled.into_any_element();
+    }
+    InteractiveText::new(SharedString::from(format!("links-{id}")), styled)
+        .on_click(ranges, move |index, _, cx| {
+            // URL déjà validée par le domaine : http ou https, jamais un autre schéma.
+            if let Some(url) = urls.get(index) {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
+}
+
 /// Couleur de la pastille ; `None` pour `Unknown` (aucun élément dessiné).
 fn presence_color(presence: Presence, p: &Palette) -> Option<Hsla> {
     match presence {
@@ -262,6 +329,10 @@ pub struct MainView {
     notice: Option<String>,
     /// Message en cours de modification (son id d'événement) : la saisie est alors en « mode édition ».
     editing: Option<EventId>,
+    /// Message auquel le prochain envoi répond.
+    replying: Option<EventId>,
+    /// Autocomplétion `@` ouverte au-dessus de la saisie.
+    mention: Option<MentionPopup>,
     /// Message dont la suppression attend sa confirmation.
     pending_delete: Option<EventId>,
     /// Limite les notices « j'écris » ; l'horloge est `clock`.
@@ -311,6 +382,10 @@ impl MainView {
             _ => {}
         })
         .detach();
+        cx.subscribe_in(&composer, window, |this, _, event: &InputEditsEvent, window, cx| {
+            this.capitalize_typed_letter(event, window, cx);
+        })
+        .detach();
         Self {
             user_label,
             rooms: RoomsState::Syncing,
@@ -333,6 +408,8 @@ impl MainView {
             selected_event: None,
             notice: None,
             editing: None,
+            replying: None,
+            mention: None,
             pending_delete: None,
             typing_throttle: TypingThrottle::default(),
             typing_gen: 0,
@@ -484,7 +561,7 @@ impl MainView {
         let mut view = Self::demo_timeline(window, cx);
         view.demo_hold_pending = true;
         if let Some(room) = view.timeline.room().cloned() {
-            view.send_body(room, "Bonjour depuis la démo !".to_owned(), window, cx);
+            view.send_body(room, "Bonjour depuis la démo !".to_owned(), None, window, cx);
         }
         view
     }
@@ -535,6 +612,20 @@ impl MainView {
         view
     }
 
+    /// Démonstration des réponses et mentions : `--demo-timeline` avec une réponse reçue (mention et lien), une réponse en
+    /// cours de saisie et l'autocomplétion `@` ouverte.
+    pub fn demo_reply(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        let room = RoomId::from(demo::ROOM_ID);
+        view.apply_timeline(TimelineUpdate::Events { room, events: demo::reply_events(), at_start: None }, cx);
+        if let Some(target) = view.timeline.events().last().and_then(|event| event.event_id.clone()) {
+            view.begin_reply(target, window, cx);
+        }
+        view.composer.update(cx, |state, cx| state.insert("Merci @al", window, cx));
+        view.refresh_mentions(cx);
+        view
+    }
+
     /// Présence d'un seul utilisateur : ne redessine que si elle a changé (pas de rechargement de la timeline).
     pub fn apply_presence(&mut self, user_id: &str, state: Presence, cx: &mut Context<Self>) {
         if self.timeline.set_presence(user_id, state) {
@@ -580,12 +671,15 @@ impl MainView {
     fn start_timeline(&mut self, id: RoomId, cx: &mut Context<Self>) {
         // On quitte le salon : plus de modification ni de suppression en attente, plus de « j'écris ».
         self.editing = None;
+        self.replying = None;
+        self.mention = None;
         self.pending_delete = None;
         self.reaction_picker = None;
         self.stop_typing(cx);
         self.timeline.select(id.clone());
         self.scroll = UniformListScrollHandle::new();
         if self.demo {
+            self.timeline.apply(TimelineUpdate::Members { room: id.clone(), members: demo::demo_members() });
             let (events, at_start) = demo::initial_page(&id);
             self.apply_timeline(
                 TimelineUpdate::Events { room: id, events, at_start: Some(at_start) },
@@ -628,8 +722,13 @@ impl MainView {
         let at_bottom = self.scroll.is_scrolled_to_end() != Some(false);
         // Échec d'envoi : le brouillon retourne dans le champ (au prochain rendu, qui a la fenêtre).
         let mut edit_target: Option<EventId> = None;
+        let mut reply_target: Option<EventId> = None;
         let draft_to_restore = match &update {
             TimelineUpdate::SendFailed { room, text, .. } if self.timeline.room() == Some(room) => {
+                Some(text.clone())
+            }
+            TimelineUpdate::ReplyFailed { room, event_id, text, .. } if self.timeline.room() == Some(room) => {
+                reply_target = Some(event_id.clone());
                 Some(text.clone())
             }
             TimelineUpdate::EditFailed { room, event_id, text, .. }
@@ -649,9 +748,13 @@ impl MainView {
             }
             _ => None,
         };
+        let members_changed = matches!(update, TimelineUpdate::Members { .. });
         let applied = self.timeline.apply(update);
         if applied.ignored {
             return;
+        }
+        if members_changed {
+            self.refresh_mentions(cx);
         }
         if let Some(key) = media_key {
             self.ingest_image(&key);
@@ -661,6 +764,10 @@ impl MainView {
         }
         if edit_target.is_some() {
             self.editing = edit_target;
+        }
+        // La cible ne revient qu'avec son brouillon : elle ne s'attache jamais à un autre texte saisi entre-temps.
+        if reply_target.is_some() && self.editing.is_none() && self.composer.read(cx).value().is_empty() {
+            self.replying = reply_target;
         }
         self.sync_composer(cx);
         if was_empty && !self.timeline.events().is_empty() {
@@ -812,8 +919,84 @@ impl MainView {
         };
         match self.editing.clone() {
             Some(event_id) => self.edit_message(room, event_id, body, window, cx),
-            None => self.send_body(room, body, window, cx),
+            None => {
+                let reply_to = self.replying.take();
+                self.send_body(room, body, reply_to, window, cx);
+            }
         }
+    }
+
+    /// Majuscule automatique : seulement sur **un caractère que l'on vient de taper**. Un collage, une suppression ou un
+    /// remplacement de même longueur (notre propre majuscule, ou son annulation par Ctrl+Z) n'est jamais retouché.
+    fn capitalize_typed_letter(&mut self, event: &InputEditsEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let [(edit, _)] = event.edits() else {
+            return;
+        };
+        let (text, cursor) = {
+            let state = self.composer.read(cx);
+            (state.value(), state.cursor())
+        };
+        let one_letter = text.get(edit.start_byte..edit.new_end_byte).is_some_and(|typed| typed.chars().count() == 1);
+        if edit.old_end_byte == edit.new_end_byte {
+            // Ctrl+Z sur une majuscule automatique rétablit aussi la sélection de la lettre : on la replie, sinon la frappe
+            // suivante effacerait cette lettre.
+            if one_letter && self.composer.read(cx).selected_range() == (edit.start_byte..edit.new_end_byte) {
+                self.composer.update(cx, |state, cx| state.set_selected_range(edit.new_end_byte..edit.new_end_byte, cx));
+            }
+            return;
+        }
+        if !one_letter || edit.new_end_byte != cursor {
+            return;
+        }
+        if let Some((range, upper)) = auto_capital(&text, cursor) {
+            self.composer.update(cx, |state, cx| {
+                state.set_selected_range(range, cx);
+                state.replace(upper, window, cx);
+            });
+        }
+    }
+
+    /// Ouvre, met à jour ou ferme l'autocomplétion selon le `@…` qui précède le curseur.
+    fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let items = mention_query(&text, state.cursor())
+            .map(|range| mention_suggestions(self.timeline.members(), &text[range.start + 1..range.end]))
+            .unwrap_or_default();
+        self.mention = (!items.is_empty()).then_some(MentionPopup { items, index: 0 });
+        cx.notify();
+    }
+
+    /// Flèches haut / bas dans la liste, en boucle ; `false` si l'autocomplétion est fermée.
+    fn move_mention(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = &mut self.mention else {
+            return false;
+        };
+        let count = popup.items.len();
+        popup.index = (popup.index + if down { 1 } else { count - 1 }) % count;
+        cx.notify();
+        true
+    }
+
+    /// Remplace le `@…` en cours de saisie par le membre choisi (`None` : la ligne active) ; `false` si la liste est fermée.
+    fn accept_mention(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = self.mention.take() else {
+            return false;
+        };
+        cx.notify();
+        let state = self.composer.read(cx);
+        let query = mention_query(&state.value(), state.cursor());
+        // Curseur déplacé hors du « @… » depuis l'ouverture : la liste se ferme, la touche garde son effet normal.
+        let (Some(range), Some(member)) = (query, popup.items.get(index.unwrap_or(popup.index))) else {
+            return false;
+        };
+        let insertion = mention_insertion(self.timeline.members(), member);
+        self.composer.update(cx, |state, cx| {
+            state.set_selected_range(range, cx);
+            state.replace(insertion, window, cx);
+            state.focus(window, cx);
+        });
+        true
     }
 
     /// Un changement de texte : au plus une notice « j'écris » par fenêtre de temps (voir
@@ -821,6 +1004,7 @@ impl MainView {
     fn on_composer_changed(&mut self, cx: &mut Context<Self>) {
         // Le bouton « Envoyer » dépend du contenu : on redessine à chaque changement.
         cx.notify();
+        self.refresh_mentions(cx);
         let Some(room) = self.timeline.room().cloned() else {
             return;
         };
@@ -892,6 +1076,8 @@ impl MainView {
     /// Action « modifier » d'une ligne : la saisie est pré-remplie avec le texte du message.
     fn begin_edit(&mut self, event_id: EventId, body: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = None;
+        self.replying = None;
+        self.mention = None;
         self.timeline.clear_send_failure();
         self.editing = Some(event_id);
         self.composer.update(cx, |state, cx| {
@@ -903,9 +1089,29 @@ impl MainView {
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.take().is_some() {
+            self.mention = None;
             self.composer.update(cx, |state, cx| state.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    /// Action « répondre » d'une ligne : le message cité s'affiche au-dessus de la saisie, dont le brouillon est conservé
+    /// (sauf si c'était une modification, alors abandonnée).
+    fn begin_reply(&mut self, event_id: EventId, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_edit(window, cx);
+        self.pending_delete = None;
+        self.replying = Some(event_id);
+        self.composer.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Libellé du message cité : le message chargé (à jour), à défaut ce que la réponse en sait.
+    fn quote_label(&self, event_id: &EventId, reply: Option<&ReplyVm>) -> String {
+        let (sender, body) = match self.timeline.event(event_id) {
+            Some(event) => (Some(event.sender_name.as_str()), Some(event.body.as_str())),
+            None => (reply.and_then(|r| r.sender_name.as_deref()), reply.and_then(|r| r.body.as_deref())),
+        };
+        reply_label(sender, body, self.timeline.members())
     }
 
     /// Action « supprimer » d'une ligne : demande une confirmation, ne supprime rien encore.
@@ -935,18 +1141,29 @@ impl MainView {
 
     /// Envoi : champ vidé, focus conservé, vue collée en bas, puis commande vers le pont (ou écho
     /// simulé en démonstration). Aucun appel réseau ici.
-    fn send_body(&mut self, room: RoomId, body: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_body(
+        &mut self,
+        room: RoomId,
+        body: String,
+        reply_to: Option<EventId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.timeline.clear_send_failure();
         self.stop_typing(cx);
+        self.mention = None;
         self.composer.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
         self.scroll.scroll_to_bottom();
         if self.demo {
-            self.demo_send_echo(room, body, cx);
+            self.demo_send_echo(room, body, reply_to, cx);
         } else {
-            cx.emit(MainEvent::SendText { room, body });
+            cx.emit(match reply_to {
+                Some(event_id) => MainEvent::Reply { room, event_id, body },
+                None => MainEvent::SendText { room, body },
+            });
         }
         cx.notify();
     }
@@ -1002,7 +1219,11 @@ impl MainView {
             return;
         };
         match failure.action {
-            FailedAction::Send => self.send_body(room, failure.text, window, cx),
+            FailedAction::Send => self.send_body(room, failure.text, None, window, cx),
+            FailedAction::Reply(event_id) => {
+                self.replying = None;
+                self.send_body(room, failure.text, Some(event_id), window, cx);
+            }
             FailedAction::Edit(event_id) => self.edit_message(room, event_id, failure.text, window, cx),
             FailedAction::Delete(event_id) => self.redact(room, event_id, cx),
             FailedAction::React(event_id, key) => self.react(event_id, key, cx),
@@ -1098,6 +1319,8 @@ impl MainView {
             edited: false,
             read_by: Vec::new(),
             media: Some(media),
+            reply: None,
+            mentions: Vec::new(),
         };
         self.apply_timeline(
             TimelineUpdate::Events { room: room.clone(), events: vec![echo.clone()], at_start: None },
@@ -1128,7 +1351,7 @@ impl MainView {
     }
 
     /// Démonstration : écho local immédiat, confirmé après un délai (sans réseau).
-    fn demo_send_echo(&mut self, room: RoomId, body: String, cx: &mut Context<Self>) {
+    fn demo_send_echo(&mut self, room: RoomId, body: String, reply_to: Option<EventId>, cx: &mut Context<Self>) {
         self.demo_sent += 1;
         let last_ts = self.timeline.events().last().map_or(0, |e| e.timestamp_ms);
         let echo = EventVm {
@@ -1146,6 +1369,8 @@ impl MainView {
             edited: false,
             read_by: Vec::new(),
             media: None,
+            reply: reply_to.map(|event_id| ReplyVm { event_id, sender_name: None, body: None }),
+            mentions: Vec::new(),
         };
         self.apply_timeline(
             TimelineUpdate::Events { room: room.clone(), events: vec![echo.clone()], at_start: None },
@@ -1180,6 +1405,7 @@ impl MainView {
         let typing = typing_label(self.timeline.typing());
         let editing = self.editing.is_some();
         let deleting = self.pending_delete.is_some();
+        let replying = self.replying.as_ref().map(|event_id| self.quote_label(event_id, None));
         div()
             .id("composer")
             .flex_none()
@@ -1251,6 +1477,35 @@ impl MainView {
                     .test_support()
                     .aria_label("Modification en cours")
             }))
+            .children(replying.map(|quote| {
+                let label = SharedString::from(quote.clone());
+                div()
+                    .id("reply-banner")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_sm()
+                            .text_color(p.text_secondary)
+                            .child(quote),
+                    )
+                    .child(
+                        Button::new("reply-cancel")
+                            .label("Annuler")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.replying = None;
+                                cx.notify();
+                            })),
+                    )
+                    .test_support()
+                    .aria_label(label)
+            }))
             .children(self.notice.clone().map(|message| {
                 let label = SharedString::from(message.clone());
                 div()
@@ -1290,6 +1545,36 @@ impl MainView {
             .child(
                 div()
                     .id("composer-box")
+                    .relative()
+                    // Autocomplétion ouverte : ces touches la pilotent au lieu d'agir sur le champ (phase de capture, donc
+                    // avant lui). Fermée, elles gardent leur effet habituel.
+                    .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                        if !action.shift && this.accept_mention(None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if this.accept_mention(None, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        if this.move_mention(true, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        if this.move_mention(false, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                        if this.mention.take().is_some() {
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(self.mention.as_ref().map(|popup| Self::mention_popup(popup, p, cx)))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1349,6 +1634,57 @@ impl MainView {
             }))
             .test_support()
             .aria_label("Zone de saisie")
+    }
+
+    /// Liste des membres proposés, posée au-dessus du bloc de saisie (par-dessus la timeline, sans la décaler).
+    fn mention_popup(popup: &MentionPopup, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = popup.items.iter().enumerate().map(|(n, member)| {
+            let active = n == popup.index;
+            div()
+                .id(SharedString::from(format!("mention-{n}")))
+                .flex()
+                .items_baseline()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if active { p.selected } else { p.panel })
+                .hover(|style| style.bg(p.hover))
+                .child(div().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(member.name.clone()))
+                .child(
+                    div()
+                        .text_size(px(META_TEXT_SIZE))
+                        .text_color(p.text_secondary)
+                        .child(format!("@{}", localpart(&member.user_id))),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.accept_mention(Some(n), window, cx);
+                }))
+                .test_support()
+                .aria_label(SharedString::from(format!(
+                    "{} {}{}",
+                    member.name,
+                    member.user_id,
+                    if active { " [sélectionné]" } else { "" }
+                )))
+        });
+        div().absolute().bottom_full().left_0().w_full().pb_1().child(deferred(
+            div()
+                .id("mention-popup")
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .shadow_md()
+                .occlude()
+                .children(rows)
+                .test_support()
+                .aria_label("Mentionner un membre"),
+        ))
     }
 
     fn room_row(&self, index: usize, room: &RoomVm, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1680,11 +2016,11 @@ impl MainView {
         read_label: Option<String>,
         media: Option<MediaRender>,
         selected: bool,
-        head: RowHead,
+        head: RowHead<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
-        let RowHead { starts_group, avatar, presence, reactions, picker } = head;
+        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members } = head;
         let has_reactions = !reactions.is_empty();
         let undecryptable = event.state == EventState::Indechiffrable;
         let media_failed = matches!(
@@ -1711,12 +2047,17 @@ impl MainView {
             (Some(m), _) => m.with_caption(&event.body, &m.summary()),
             (None, _) => event.body.clone(),
         };
-        // « Réagir » : tout message confirmé et sain, le mien ou non ; modifier/supprimer : le mien seulement.
+        let rich = rich_text(&body_text, members, &event.mentions);
+        let body_text = rich.text.clone();
+        // « Réagir » et « Répondre » : tout message confirmé et sain, le mien ou non ; « Copier » : s'il a du texte ;
+        // modifier/supprimer : le mien seulement.
         let actions = event.event_id.clone().filter(|_| event.state == EventState::Normal).map(|event_id| {
             let body = event.body.clone();
             let own = event.can_edit_or_delete();
             let picker_open = picker.is_some();
-            let (edit_id, delete_id, react_id) = (event_id.clone(), event_id.clone(), event_id);
+            let copied = event.copyable_text().map(str::to_owned);
+            let (edit_id, delete_id, reply_id, react_id) =
+                (event_id.clone(), event_id.clone(), event_id.clone(), event_id);
             let react_button = Button::new(SharedString::from(format!("react-{index}")))
                 .label("Réagir")
                 .xsmall()
@@ -1745,6 +2086,18 @@ impl MainView {
                 .test_support()
                 .aria_label("Actions du message")
                 .child(div().relative().child(react_button).children(panel))
+                .child(
+                    Button::new(SharedString::from(format!("reply-{index}")))
+                        .label("Répondre")
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| this.begin_reply(reply_id.clone(), window, cx))),
+                )
+                .children(copied.map(|text| {
+                    Button::new(SharedString::from(format!("copy-{index}")))
+                        .label("Copier")
+                        .xsmall()
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+                }))
                 // Un média n'a pas de texte à modifier : seule la suppression est proposée.
                 .children((own && event.media.is_none()).then(|| {
                     Button::new(SharedString::from(format!("edit-{index}")))
@@ -1766,6 +2119,7 @@ impl MainView {
         let opacity = if dim { 0.6 } else { 1.0 };
         let body_color = if undecryptable || failed { p.error } else { p.text_secondary };
         let body = div()
+            .id(SharedString::from(format!("body-{index}")))
             .w_full()
             .overflow_hidden()
             .whitespace_nowrap()
@@ -1774,7 +2128,9 @@ impl MainView {
             .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
             .when(deleted, |row| row.italic())
             .text_color(body_color)
-            .child(body_text.clone());
+            .child(rich_body(&event.id, rich, &p))
+            .test_support()
+            .aria_label(SharedString::from(body_text.clone()));
         // Rangée de pastilles **sous** le corps : jamais à sa place, hauteur fixe, dans les 48 px de la ligne.
         let chips = has_reactions.then(|| {
             div()
@@ -1834,8 +2190,24 @@ impl MainView {
                         .gap_2()
                         .items_baseline()
                         .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
-                        .child(div().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(event.sender_name.clone()))
-                        .child(div().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(time_label))
+                        .child(div().flex_none().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(event.sender_name.clone()))
+                        .child(div().flex_none().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(time_label))
+                        // Message cité sur la ligne d'en-tête : la ligne garde ses 48 px.
+                        .children(reply.clone().map(|quote| {
+                            let label = SharedString::from(quote.clone());
+                            div()
+                                .id(SharedString::from(format!("quote-{index}")))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(META_TEXT_SIZE))
+                                .text_color(p.text_secondary)
+                                .child(quote)
+                                .test_support()
+                                .aria_label(label)
+                        }))
                         .test_support()
                         .aria_label(SharedString::from(format!("{} {}", event.sender_name, event.time_label))),
                 )
@@ -1950,7 +2322,7 @@ impl MainView {
             .children(actions)
             .test_support()
             .aria_label(SharedString::from(format!(
-                "{} : {}{}{}{}{}{}",
+                "{} : {}{}{}{}{}{}{}",
                 event.sender_name,
                 media_aria.as_deref().map_or(body_text.clone(), |_| body_text.clone()),
                 match event.state {
@@ -1959,6 +2331,7 @@ impl MainView {
                     _ => "",
                 },
                 if event.edited { " [modifié]" } else { "" },
+                reply.map(|quote| format!(" [{quote}]")).unwrap_or_default(),
                 read_label.map(|r| format!(" [{r}]")).unwrap_or_default(),
                 if selected { " [sélectionné]" } else { "" },
                 match &event.media {
@@ -2079,7 +2452,10 @@ impl MainView {
                                 let picker = (event.event_id.is_some() && this.reaction_picker == event.event_id).then(|| {
                                     PickerRender { recent: this.recent_emojis.clone(), focus: this.picker_focus.clone() }
                                 });
-                                Self::event_row(index, event, read, media, selected, RowHead { starts_group: starts, avatar, presence, reactions, picker }, cx)
+                                let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
+                                let members = this.timeline.members();
+                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members };
+                                Self::event_row(index, event, read, media, selected, head, cx)
                             })
                             .collect::<Vec<_>>()
                     }),

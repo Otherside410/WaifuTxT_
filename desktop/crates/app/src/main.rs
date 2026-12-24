@@ -57,6 +57,8 @@ const DEMO_VIEWER_FLAG: &str = "--demo-viewer";
 const DEMO_PRESENCE_FLAG: &str = "--demo-presence";
 /// Variante : comme `--demo-timeline`, avec le sélecteur d'émojis déjà ouvert sur le dernier message (et deux récents).
 const DEMO_PICKER_FLAG: &str = "--demo-picker";
+/// Démonstration des réponses et mentions : réponse reçue, réponse en cours et autocomplétion `@` ouverte.
+const DEMO_REPLY_FLAG: &str = "--demo-reply";
 /// Banc W06 : fait défiler 5 000 messages de démonstration dans une vraie fenêtre, imprime les intervalles entre rendus
 /// (médiane / p95 / max) et le nombre de lignes construites par rendu, puis quitte. Ni réseau, ni client Matrix.
 const BENCH_TIMELINE_FLAG: &str = "--bench-timeline";
@@ -74,10 +76,11 @@ fn main() -> ExitCode {
     }
     let demo_presence = args.iter().any(|arg| arg == DEMO_PRESENCE_FLAG);
     let demo_picker = args.iter().any(|arg| arg == DEMO_PICKER_FLAG);
+    let demo_reply = args.iter().any(|arg| arg == DEMO_REPLY_FLAG);
     let demo_viewer = args.iter().any(|arg| arg == DEMO_VIEWER_FLAG);
     let demo_media = demo_viewer || args.iter().any(|arg| arg == DEMO_MEDIA_FLAG);
     let demo_send = args.iter().any(|arg| arg == DEMO_SEND_FLAG);
-    let demo_timeline = demo_presence || demo_picker || demo_media || demo_send || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
+    let demo_timeline = demo_reply || demo_presence || demo_picker || demo_media || demo_send || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
     let bench_timeline = args.iter().any(|arg| arg == BENCH_TIMELINE_FLAG);
     let demo = bench_timeline || demo_timeline || args.iter().any(|arg| arg == DEMO_FLAG);
 
@@ -130,7 +133,9 @@ fn main() -> ExitCode {
             }
             None => gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    if demo_picker {
+                    if demo_reply {
+                        MainView::demo_reply(window, cx)
+                    } else if demo_picker {
                         MainView::demo_picker(window, cx)
                     } else if demo_presence {
                         MainView::demo_presence(window, cx)
