@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use domain::{
     auto_capital, avatar_key, emoji_query, replace_shortcodes, same_emoji, search_emojis, Badge, Emoji, localpart, mention_insertion, mention_query,
-    mention_suggestions, quote_preview, rich_text, MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
+    mention_suggestions, quote_preview, rich_text, MemberVm, Presence, ReplyVm, ThreadBadge, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
     VerificationCommand, ProfileCommand, ProfileSection, ProfileUpdate, DesktopSettings, MAX_EMOJI_SUGGESTIONS,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
@@ -36,6 +36,11 @@ use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
 use crate::room_dialog::RoomDialog;
 use crate::profile::{ProfileEvent, ProfileView};
 use crate::theme_gpui::Palette;
+use crate::thread_panel::ThreadCommand;
+
+mod threads;
+
+use threads::ThreadsColumn;
 
 mod desktop;
 mod members;
@@ -99,6 +104,8 @@ struct RowHead<'a> {
     reply: Option<String>,
     /// Membres du salon, pour reconnaître les mentions du corps.
     members: &'a [MemberVm],
+    /// Fil dont ce message est l'origine.
+    thread: Option<ThreadBadge>,
 }
 
 /// Autocomplétion `@` ouverte : membres proposés et ligne active.
@@ -204,6 +211,15 @@ pub enum MainEvent {
     SetNotifications(bool),
     /// Activer ou non le lancement au démarrage ; l'état obtenu revient par [`MainView::set_desktop_settings`].
     SetAutostart(bool),
+    /// Suivre le fil dont l'origine est `root` ; il remplace le précédent. Suite par [`MainView::apply_thread`].
+    OpenThread { room: RoomId, root: EventId },
+    CloseThread,
+    /// Action sur le fil ouvert.
+    Thread(ThreadCommand),
+    /// Suivre la liste des fils de ce salon, ou plus aucune. Suite par [`MainView::apply_threads`].
+    WatchThreads(Option<RoomId>),
+    MoreThreads,
+    RefreshThreads,
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -446,6 +462,7 @@ pub struct MainView {
     desktop_open: bool,
     desktop_error: Option<String>,
     _shortcuts: Subscription,
+    threads: ThreadsColumn,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -545,6 +562,7 @@ impl MainView {
             desktop_open: false,
             desktop_error: None,
             _shortcuts: Self::listen_to_shortcuts(window, cx),
+            threads: ThreadsColumn::default(),
         }
     }
 
@@ -610,6 +628,7 @@ impl MainView {
             if !list.iter().any(|r| &r.id == selected) {
                 self.timeline.clear();
                 self.watch_members(cx);
+                self.leave_threads(cx);
             }
         }
         self.rooms = rooms;
@@ -731,6 +750,10 @@ impl MainView {
                 ),
                 (EventId::from("$demo-ev-0198"), vec![reactions("😂", &["bob"])]),
             ],
+        });
+        view.timeline.apply(TimelineUpdate::Threads {
+            room: RoomId::from(demo::ROOM_ID),
+            threads: demo::demo_thread_badges(),
         });
         // Démonstration : un autre membre est en train d'écrire.
         view.timeline.apply(TimelineUpdate::Typing {
@@ -876,6 +899,7 @@ impl MainView {
         self.emoji_popup = None;
         self.reader = None;
         self.stop_typing(cx);
+        self.leave_threads(cx);
         self.timeline.select(id.clone());
         self.scroll = UniformListScrollHandle::new();
         if self.demo {
@@ -960,6 +984,7 @@ impl MainView {
         if let Some(key) = media_key {
             self.ingest_image(&key);
         }
+        self.refresh_threads_if_new(cx);
         if draft_to_restore.is_some() {
             self.pending_restore = draft_to_restore;
         }
@@ -2369,8 +2394,9 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
-        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members } = head;
-        let has_reactions = !reactions.is_empty();
+        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members, thread } = head;
+        // Réactions et pastille de fil partagent la même rangée.
+        let has_chips = !reactions.is_empty() || thread.is_some();
         let undecryptable = event.state == EventState::Indechiffrable;
         let media_failed = matches!(
             media.as_ref().map(|m| &m.display),
@@ -2407,8 +2433,8 @@ impl MainView {
             let own = event.can_edit_or_delete();
             let picker_open = picker.is_some();
             let copied = event.copyable_text().map(str::to_owned);
-            let (edit_id, delete_id, reply_id, react_id) =
-                (event_id.clone(), event_id.clone(), event_id.clone(), event_id);
+            let (edit_id, delete_id, reply_id, react_id, thread_id) =
+                (event_id.clone(), event_id.clone(), event_id.clone(), event_id.clone(), event_id);
             let react_button = Button::new(SharedString::from(format!("react-{index}")))
                 .label("Réagir")
                 .xsmall()
@@ -2443,6 +2469,13 @@ impl MainView {
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| this.begin_reply(reply_id.clone(), window, cx))),
                 )
+                .child(
+                    Button::new(SharedString::from(format!("reply-thread-{index}")))
+                        .label("Fil")
+                        .tooltip("Répondre dans un fil")
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_thread(thread_id.clone(), window, cx))),
+                )
                 .children(copied.map(|text| {
                     Button::new(SharedString::from(format!("copy-{index}")))
                         .label("Copier")
@@ -2476,7 +2509,7 @@ impl MainView {
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(px(BODY_TEXT_SIZE))
-            .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
+            .when(has_chips, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
             .when(deleted, |row| row.italic())
             .text_color(body_color)
             .child(if summary.is_empty() {
@@ -2514,7 +2547,7 @@ impl MainView {
             .children(full_button)
             .child(div().flex_1().min_w_0().child(body));
         // Rangée de pastilles **sous** le corps : jamais à sa place, hauteur fixe, dans les 48 px de la ligne.
-        let chips = has_reactions.then(|| {
+        let chips = has_chips.then(|| {
             div()
                 .id(SharedString::from(format!("reactions-{index}")))
                 .w_full()
@@ -2526,6 +2559,7 @@ impl MainView {
                 .overflow_hidden()
                 .test_support()
                 .aria_label("Réactions")
+                .children(thread.as_ref().zip(event.event_id.clone()).map(|(badge, root)| Self::thread_chip(index, root, badge, p, cx)))
                 .children(reactions.iter().map(|reaction| {
                     let (event_id, key) = (event.event_id.clone(), reaction.key.clone());
                     let senders = SharedString::from(reaction.senders.join(", "));
@@ -2571,7 +2605,7 @@ impl MainView {
                         .flex()
                         .gap_2()
                         .items_baseline()
-                        .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
+                        .when(has_chips, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
                         .child(div().flex_none().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(event.sender_name.clone()))
                         .child(div().flex_none().text_size(px(META_TEXT_SIZE)).text_color(p.text_secondary).child(time_label))
                         // Message cité sur la ligne d'en-tête : la ligne garde ses 48 px.
@@ -2762,6 +2796,7 @@ impl MainView {
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
             .children(self.open_room_buttons(&room, cx))
             .child(self.members_button(cx))
+            .child(self.threads_button(cx))
             .test_support()
             .aria_label(SharedString::from(title));
 
@@ -2836,10 +2871,11 @@ impl MainView {
                                     .as_ref()
                                     .map(|id| this.timeline.reactions_of(id).to_vec())
                                     .unwrap_or_default();
+                                let thread = event.event_id.as_ref().and_then(|id| this.timeline.thread_of(id)).cloned();
                                 let picker = event.event_id.clone().and_then(|id| this.picker_for(&PickerTarget::Reaction(id)));
                                 let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
                                 let members = this.timeline.members();
-                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members };
+                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread };
                                 Self::event_row(index, event, read, media, selected, head, cx)
                             })
                             .collect::<Vec<_>>()
@@ -3103,6 +3139,7 @@ impl Render for MainView {
             .children(self.room_dialog(cx))
             .children(self.members_panel(cx))
             .children(self.member_card(cx))
+            .children(self.threads_column(cx))
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
             .children(self.settings.clone())

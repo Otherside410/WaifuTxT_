@@ -2,12 +2,13 @@
 //!
 //! Une tâche par salon sélectionné : chargement initial, pagination vers le haut à la demande, et
 //! temps réel (chaque lot de modifications republie un instantané que le domaine fusionne par id).
+//! Les réponses d'un fil n'y figurent pas : elles ont leur propre timeline, [`run_thread`], ouverte avec le panneau du fil.
 //! Tout s'exécute sur Tokio ; l'UI ne fait que recevoir des [`TimelineUpdate`].
 
 use chrono::{DateTime, Local, TimeZone};
 use domain::{
     find_mentions, initials, localpart, EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm,
-    ReactionVm, ReplyVm, RoomId, TimelineUpdate, REDACTED_PLACEHOLDER, UNDECRYPTABLE_PLACEHOLDER,
+    ReactionVm, ReplyVm, RoomId, ThreadBadge, TimelineUpdate, REDACTED_PLACEHOLDER, UNDECRYPTABLE_PLACEHOLDER,
 };
 use futures_util::StreamExt;
 use matrix_sdk::room::edit::EditedContent;
@@ -24,7 +25,7 @@ use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseIm
 use matrix_sdk::{Client, RoomMemberships};
 use matrix_sdk_ui::timeline::{
     AttachmentConfig, EventSendState, EventTimelineItem, InReplyToDetails, MsgLikeContent, MsgLikeKind, Profile, ReactionsByKeyBySender,
-    RoomExt, Timeline, TimelineDetails, TimelineEventItemId, TimelineItem, TimelineItemContent,
+    RoomExt, Timeline, TimelineDetails, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineItemContent,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
@@ -380,7 +381,7 @@ fn reply_vm(details: &InReplyToDetails) -> ReplyVm {
     let TimelineDetails::Ready(quoted) = &details.event else {
         return ReplyVm { event_id, sender_name: None, body: None };
     };
-    let sender_name = display_name(&quoted.sender_profile, &quoted.sender);
+    let sender_name = sender_name(&quoted.sender, &quoted.sender_profile);
     let body = quoted.content.as_msglike().and_then(|content| match &content.kind {
         MsgLikeKind::Message(message) => Some(message.body().to_owned()),
         MsgLikeKind::Redacted => Some(REDACTED_PLACEHOLDER.to_owned()),
@@ -469,14 +470,42 @@ fn snapshot_reactions<'a>(
         .collect()
 }
 
-/// Nom d'affichage d'un expéditeur, ou sa partie locale si son profil est vide ou inconnu.
-fn display_name(profile: &TimelineDetails<Profile>, sender: &SdkUserId) -> String {
-    match profile {
+/// Table des fils de l'instantané : messages confirmés qui sont l'origine d'un fil. Le SDK tient le compte à jour.
+fn snapshot_threads<'a>(items: impl IntoIterator<Item = &'a std::sync::Arc<TimelineItem>>) -> Vec<(EventId, ThreadBadge)> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let event = item.as_event()?;
+            let summary = event.content().as_msglike()?.thread_summary.as_ref()?;
+            let latest_sender = match &summary.latest_event {
+                TimelineDetails::Ready(latest) => Some(sender_name(&latest.sender, &latest.sender_profile)),
+                _ => None,
+            };
+            Some((EventId::from(event.event_id()?.as_str()), ThreadBadge { replies: summary.num_replies, latest_sender }))
+        })
+        .collect()
+}
+
+/// Nom affiché d'un expéditeur : celui de son profil s'il est connu, sinon la partie locale de son identifiant.
+pub(crate) fn sender_name(sender: &SdkUserId, profile: &TimelineDetails<Profile>) -> String {
+    let name = match profile {
         TimelineDetails::Ready(profile) => profile.display_name.clone(),
         _ => None,
+    };
+    name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| localpart(sender.as_str()).to_owned())
+}
+
+/// Texte d'un message, ou ce qui en tient lieu.
+pub(crate) fn plain_text(kind: &MsgLikeKind) -> String {
+    match kind {
+        MsgLikeKind::Message(message) => message.body(),
+        MsgLikeKind::UnableToDecrypt(_) => UNDECRYPTABLE_PLACEHOLDER,
+        MsgLikeKind::Redacted => REDACTED_PLACEHOLDER,
+        MsgLikeKind::Sticker(_) => "[autocollant]",
+        MsgLikeKind::Poll(_) => "[sondage]",
+        _ => "[contenu non pris en charge]",
     }
-    .filter(|name| !name.trim().is_empty())
-    .unwrap_or_else(|| localpart(sender.as_str()).to_owned())
+    .to_owned()
 }
 
 /// Convertit un élément du SDK ; `None` pour ce qui n'est pas un message (séparateurs, changements
@@ -503,13 +532,9 @@ fn to_event_vm(
             blocks = message_format(message.msgtype());
             (text, EventState::Normal)
         }
-        MsgLikeKind::UnableToDecrypt(_) => {
-            (UNDECRYPTABLE_PLACEHOLDER.to_owned(), EventState::Indechiffrable)
-        }
-        MsgLikeKind::Redacted => (REDACTED_PLACEHOLDER.to_owned(), EventState::Supprime),
-        MsgLikeKind::Sticker(_) => ("[autocollant]".to_owned(), EventState::Normal),
-        MsgLikeKind::Poll(_) => ("[sondage]".to_owned(), EventState::Normal),
-        _ => ("[contenu non pris en charge]".to_owned(), EventState::Normal),
+        kind @ MsgLikeKind::UnableToDecrypt(_) => (plain_text(kind), EventState::Indechiffrable),
+        kind @ MsgLikeKind::Redacted => (plain_text(kind), EventState::Supprime),
+        kind => (plain_text(kind), EventState::Normal),
     };
     if event.is_local_echo() && state == EventState::Normal {
         state = match event.send_state() {
@@ -551,7 +576,7 @@ fn to_event_vm(
             declared_size: None,
         });
     }
-    let sender_name = display_name(event.sender_profile(), event.sender());
+    let sender_name = sender_name(event.sender(), event.sender_profile());
     let timestamp_ms = u64::from(event.timestamp().0);
     // Id d'événement réel : seulement une fois confirmé (jamais sur un écho local).
     let event_id = if event.is_local_echo() {
@@ -597,6 +622,34 @@ fn snapshot<'a>(
 pub async fn run_timeline(
     client: Client,
     room: RoomId,
+    commands: UnboundedReceiver<TimelineCommand>,
+    media_cache: std::sync::Arc<MediaCache>,
+    publish: impl Fn(TimelineUpdate),
+) {
+    follow(client, room, TimelineFocus::Live { hide_threaded_events: true }, commands, media_cache, publish).await;
+}
+
+/// Suit de même le fil dont l'origine est `root`. Le SDK ajoute lui-même la relation `m.thread` (et son repli) à tout ce qui est
+/// envoyé d'ici, chiffre si le salon l'est, et borne les accusés de lecture au fil. `root` peut ne pas encore avoir de réponse :
+/// la première crée le fil.
+pub async fn run_thread(
+    client: Client,
+    room: RoomId,
+    root: EventId,
+    commands: UnboundedReceiver<TimelineCommand>,
+    media_cache: std::sync::Arc<MediaCache>,
+    publish: impl Fn(TimelineUpdate),
+) {
+    match SdkEventId::parse(root.as_str()) {
+        Ok(root_event_id) => follow(client, room, TimelineFocus::Thread { root_event_id }, commands, media_cache, publish).await,
+        Err(_) => publish(TimelineUpdate::Failed { room, message: "Identifiant de message invalide.".to_owned() }),
+    }
+}
+
+async fn follow(
+    client: Client,
+    room: RoomId,
+    focus: TimelineFocus,
     mut commands: UnboundedReceiver<TimelineCommand>,
     media_cache: std::sync::Arc<MediaCache>,
     publish: impl Fn(TimelineUpdate),
@@ -658,7 +711,7 @@ pub async fn run_timeline(
     let own_user = client.user_id().map(ToOwned::to_owned);
     let (media_tx, mut media_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut fetcher = ImageFetcher::new(client.clone(), media_cache, media_tx);
-    let timeline = match sdk_room.timeline().await {
+    let timeline = match sdk_room.timeline_builder().with_focus(focus).build().await {
         Ok(timeline) => std::sync::Arc::new(timeline),
         Err(err) => return fail(MatrixError::Other(err.to_string()).to_string()),
     };
@@ -670,10 +723,12 @@ pub async fn run_timeline(
         ($items:expr, $at_start:expr) => {{
             let items = $items;
             let reactions = snapshot_reactions(items.iter(), own_user.as_deref());
+            let threads = snapshot_threads(items.iter());
             let (vms, requests) = snapshot(items.iter(), own_user.as_deref());
             fetcher.request(requests);
             events(vms, $at_start);
             publish(TimelineUpdate::Reactions { room: room.clone(), reactions });
+            publish(TimelineUpdate::Threads { room: room.clone(), threads });
             let mut quotes = missing_quotes(items.iter());
             quotes.retain(|id| quotes_requested.insert(id.clone()));
             if !quotes.is_empty() {

@@ -13,6 +13,7 @@ pub mod room_dialog;
 pub mod profile;
 pub mod shortcuts;
 pub mod theme;
+pub mod thread_panel;
 pub mod theme_gpui;
 pub mod timeline_proto;
 
@@ -26,5 +27,6 @@ pub use main_view::{
 pub use modal::ModalState;
 pub use profile::{ProfileEvent, ProfileView};
 pub use theme::{AccentChoice, ThemeMode, WaifuTheme};
+pub use thread_panel::{ThreadCommand, ThreadPanel, ThreadPanelEvent};
 pub use theme_gpui::{install as install_theme, Palette};
 pub use timeline_proto::{generate_messages, summarize, BenchReport, ProtoBody, ProtoMessage, TimelineBench, TimelineProto, PROTO_MESSAGES};

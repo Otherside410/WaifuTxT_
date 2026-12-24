@@ -17,6 +17,7 @@ mod room;
 mod session;
 mod settings;
 mod text;
+mod threads;
 mod verification;
 
 pub use connection::ConnectionState;
@@ -63,6 +64,8 @@ pub use text::{
     auto_capital, find_links, find_mentions, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview,
     rich_text, web_url, MemberVm, Mention, RichText, SpanKind, MAX_MENTION_SUGGESTIONS,
 };
+
+pub use threads::{replies_label, sort_threads, split_thread, ThreadBadge, ThreadVm, ThreadsUpdate};
 
 pub use verification::{
     validate_user_id, SasEmoji, VerificationCommand, VerificationPeer, VerificationStage, VerificationUpdate, VerificationVm,

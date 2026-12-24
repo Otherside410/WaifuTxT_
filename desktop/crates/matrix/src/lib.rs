@@ -13,6 +13,7 @@ pub mod recovery;
 pub mod room_commands;
 pub mod rooms;
 pub mod sync;
+pub mod threads;
 pub mod timeline;
 pub mod verification;
 
@@ -33,5 +34,6 @@ pub use recovery::{key_status, recover};
 pub use room_commands::run_room_command;
 pub use rooms::room_list;
 pub use sync::{local_snapshot, presence_updates, run_sync, SyncUpdate};
-pub use timeline::{run_timeline, TimelineCommand, PAGE_SIZE};
+pub use threads::{run_threads, ThreadsCommand};
+pub use timeline::{run_thread, run_timeline, TimelineCommand, PAGE_SIZE};
 pub use verification::run_verifications;

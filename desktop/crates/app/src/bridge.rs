@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{
-    KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, ProfileCommand, ProfileUpdate, RecoveryKey, RoomCommand, RoomId,
-    RoomOutcome, Session, TimelineUpdate, UserId, VerificationCommand, VerificationUpdate,
+    EventId, KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, ProfileCommand, ProfileUpdate, RecoveryKey, RoomCommand,
+    RoomId, RoomOutcome, Session, ThreadsUpdate, TimelineUpdate, UserId, VerificationCommand, VerificationUpdate,
 };
-use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
+use matrix::{Client, MediaCache, SyncUpdate, ThreadsCommand, TimelineCommand};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -91,6 +91,24 @@ impl MembersHandle {
 }
 
 impl Drop for MembersHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Suivi de la liste des fils du salon affiché : le lâcher l'interrompt.
+pub struct ThreadsHandle {
+    task: JoinHandle<()>,
+    commands: mpsc::UnboundedSender<ThreadsCommand>,
+}
+
+impl ThreadsHandle {
+    pub fn command(&self, command: ThreadsCommand) {
+        let _ = self.commands.send(command);
+    }
+}
+
+impl Drop for ThreadsHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -296,6 +314,31 @@ impl Bridge {
             },
         ));
         (rx, TimelineHandle { task, commands })
+    }
+
+    /// Ouvre de même le fil dont l'origine est `root`.
+    pub fn open_thread(
+        &self,
+        client: Client,
+        room: RoomId,
+        root: EventId,
+    ) -> (mpsc::UnboundedReceiver<TimelineUpdate>, TimelineHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(matrix::run_thread(client, room, root, command_rx, Arc::clone(&self.media_cache), move |update| {
+            let _ = tx.send(update);
+        }));
+        (rx, TimelineHandle { task, commands })
+    }
+
+    /// Suit la liste des fils de `room` ; les mises à jour arrivent sur le receveur.
+    pub fn watch_threads(&self, client: Client, room: RoomId) -> (mpsc::UnboundedReceiver<ThreadsUpdate>, ThreadsHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(matrix::run_threads(client, room, command_rx, move |update| {
+            let _ = tx.send(update);
+        }));
+        (rx, ThreadsHandle { task, commands })
     }
 }
 
