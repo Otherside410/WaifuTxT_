@@ -7,14 +7,14 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
 - État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (35 fonctions prouvées OK sur 62 lignes de
-  référence, 16 absentes, 10 différentes, 1 non mesurée).
+  référence, 13 absentes, 13 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 398 tests, 17 ignorés (réseau/homeserver)
+cargo test --locked                        # 415 tests, 18 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
@@ -49,6 +49,7 @@ utilisateur.
 - messages mis en forme (Markdown GFM, blocs de code colorés), envoyés avec `formatted_body` ; HTML reçu réduit à une liste blanche ;
 - gestion des salons : espaces, création, renommage, départ, invitations, messages directs, tout marquer lu ;
 - vérification d'un appareil ou d'une personne par émojis ; export et import des clés de salon au format d'Element ;
+- panneau des membres (Ctrl+Maj+M) et carte de profil : message privé, mention ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.

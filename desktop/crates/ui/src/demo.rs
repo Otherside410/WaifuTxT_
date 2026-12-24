@@ -2,7 +2,8 @@
 
 use domain::{
     EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
-    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm, SasEmoji, VerificationPeer, VerificationStage, VerificationVm,
+    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm, MemberCardVm, MemberRole, MembersStatus, MembersUpdate, Presence, RoomMemberVm,
+    SasEmoji, UserId, VerificationPeer, VerificationStage, VerificationVm,
 };
 
 /// Taille d'une page de la timeline de démonstration.
@@ -72,6 +73,40 @@ pub fn demo_avatar_payload() -> (String, MediaPayload) {
 pub const DEMO_ALICE: &str = "@alice:demo";
 pub const DEMO_BOB: &str = "@bob:demo";
 pub const DEMO_ME: &str = "@moi:demo";
+
+/// Membres factices du salon : un par rôle, et une personne qui n'a jamais écrit.
+pub fn demo_member_panel(room: &RoomId) -> MembersUpdate {
+    let member = |id: &str, name: &str, avatar: Option<&str>, role| RoomMemberVm {
+        user_id: UserId::from(id),
+        name: name.to_owned(),
+        avatar: avatar.map(str::to_owned),
+        role,
+    };
+    MembersUpdate::List {
+        room: room.clone(),
+        members: vec![
+            member(DEMO_ALICE, "Alice Demo", Some(DEMO_AVATAR_MXC), MemberRole::Admin),
+            member(DEMO_BOB, "Bob Demo", None, MemberRole::Moderator),
+            member(DEMO_ME, "Moi (démo)", None, MemberRole::Member),
+            member("@carol:demo", "Carol Silencieuse", None, MemberRole::Member),
+        ],
+        presences: vec![(UserId::from(DEMO_ALICE), Presence::Online), (UserId::from(DEMO_ME), Presence::Online)],
+        status: MembersStatus::Complete,
+    }
+}
+
+pub fn demo_member_card() -> MemberCardVm {
+    MemberCardVm {
+        status: Some("En démonstration".to_owned()),
+        bio: Some("Profil inventé, aucun serveur contacté.".to_owned()),
+        banner: Some(std::sync::Arc::new(gradient_bmp(96, 24))),
+    }
+}
+
+/// Seul le message direct avec Alice existe dans la démonstration.
+pub fn demo_direct(user: &UserId) -> Result<RoomId, String> {
+    if user.as_str() == DEMO_ALICE { Ok(RoomId::from(DM_ID)) } else { Err("Mode démonstration : aucune connexion.".to_owned()) }
+}
 
 fn demo_user_id(name: &str) -> &'static str {
     match name {

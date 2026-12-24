@@ -188,7 +188,7 @@ fn check_size(bytes: Vec<u8>) -> Result<Vec<u8>, MediaError> {
     }
 }
 
-async fn download(
+pub(crate) async fn download(
     client: &Client,
     cache: &MediaCache,
     id: &str,
