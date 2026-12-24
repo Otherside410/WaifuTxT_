@@ -7,7 +7,7 @@ use matrix::{Client, SyncUpdate, TimelineCommand};
 use ui::settings::AppSettings;
 use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette};
 
-use crate::bridge::{Bridge, SessionResult, SyncHandle, TimelineHandle, VerificationHandle};
+use crate::bridge::{Bridge, MembersHandle, SessionResult, SyncHandle, TimelineHandle, VerificationHandle};
 use crate::settings;
 
 enum Screen {
@@ -21,6 +21,8 @@ enum Screen {
         /// Timeline du salon sélectionné (une seule à la fois).
         timeline: Option<TimelineHandle>,
         verifications: VerificationHandle,
+        /// Membres du salon affiché, tant que leur panneau est ouvert.
+        members: Option<MembersHandle>,
     },
 }
 
@@ -218,6 +220,34 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MainEvent::WatchMembers(room) => this.watch_members(main, room.clone(), window, cx),
+            MainEvent::LoadMemberAvatars(avatars) => {
+                if let Screen::SignedIn { members: Some(members), .. } = &this.screen {
+                    members.load_avatars(avatars.clone());
+                }
+            }
+            MainEvent::LoadMemberCard(user) => {
+                let Screen::SignedIn { client, .. } = &this.screen else {
+                    return;
+                };
+                let (receiver, user, main) = (this.bridge.member_card(client.clone(), user.clone()), user.clone(), main.downgrade());
+                cx.spawn_in(window, async move |_, cx| {
+                    let details = receiver.await.ok().and_then(Result::ok).unwrap_or_default();
+                    main.update(cx, |main, cx| main.apply_member_card(&user, details, cx)).ok();
+                })
+                .detach();
+            }
+            MainEvent::OpenDirect(user) => {
+                let Screen::SignedIn { client, .. } = &this.screen else {
+                    return;
+                };
+                let (receiver, user, main) = (this.bridge.open_direct(client.clone(), user.clone()), user.clone(), main.downgrade());
+                cx.spawn_in(window, async move |_, cx| {
+                    let outcome = receiver.await.unwrap_or_else(|_| Err("tâche interrompue".to_owned()));
+                    main.update(cx, |main, cx| main.finish_direct(&user, outcome, cx)).ok();
+                })
+                .detach();
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
@@ -273,7 +303,7 @@ impl AppRoot {
         })
         .detach();
 
-        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications };
+        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None };
         cx.notify();
     }
 
@@ -296,6 +326,28 @@ impl AppRoot {
             while let Some(update) = updates.recv().await {
                 let alive = weak_main.update(cx, |main, cx| main.apply_timeline(update, cx));
                 if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Suit les membres de `room`, ou plus aucun ; l'ancien suivi est interrompu.
+    fn watch_members(&mut self, main: &Entity<MainView>, room: Option<domain::RoomId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::SignedIn { client, members, .. } = &mut self.screen else {
+            return;
+        };
+        let Some(room) = room else {
+            *members = None;
+            return;
+        };
+        let (mut updates, handle) = self.bridge.watch_members(client.clone(), room);
+        *members = Some(handle);
+        let main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Some(update) = updates.recv().await {
+                if main.update(cx, |main, cx| main.apply_members(update, cx)).is_err() {
                     break;
                 }
             }

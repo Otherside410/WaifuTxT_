@@ -8,6 +8,7 @@ mod highlight;
 mod keys;
 mod markup;
 mod media;
+mod members;
 mod recovery;
 mod room;
 mod session;
@@ -35,6 +36,9 @@ pub use media::{
     fit_within, format_size, media_display, sniff_image_format, too_large_message, ImageKind,
     MediaDisplay, MediaKind, MediaLoad, MediaPayload, MediaStatus, MediaVm, MAX_INLINE_IMAGE_BYTES,
     MAX_UPLOAD_BYTES, MEDIA_UNAVAILABLE, THUMBNAIL_SIDE, TOO_LARGE_PREFIX,
+};
+pub use members::{
+    member_name, member_rows, mention_text, MemberCardVm, MemberRole, MemberRow, MembersStatus, MembersUpdate, RoomMemberVm,
 };
 pub use recovery::{validate_recovery_key, KeyStatus, RecoveryKey};
 pub use room::{

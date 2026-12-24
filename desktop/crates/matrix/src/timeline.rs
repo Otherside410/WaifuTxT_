@@ -67,7 +67,7 @@ pub enum TimelineCommand {
 /// une seule fois par timeline (le cache évite aussi tout retéléchargement entre timelines).
 const MAX_PARALLEL_DOWNLOADS: usize = 4;
 
-struct ImageFetcher {
+pub(crate) struct ImageFetcher {
     client: Client,
     cache: std::sync::Arc<MediaCache>,
     requested: std::collections::HashSet<String>,
@@ -77,7 +77,7 @@ struct ImageFetcher {
 }
 
 impl ImageFetcher {
-    fn new(
+    pub(crate) fn new(
         client: Client,
         cache: std::sync::Arc<MediaCache>,
         results: UnboundedSender<(String, MediaPayload)>,
@@ -93,7 +93,7 @@ impl ImageFetcher {
     }
 
     /// Lance le téléchargement des images pas encore demandées. Les tâches s'arrêtent avec la timeline.
-    fn request(&mut self, requests: Vec<ImageRequest>) {
+    pub(crate) fn request(&mut self, requests: Vec<ImageRequest>) {
         for request in requests {
             if !self.requested.insert(request.key.clone()) {
                 continue;

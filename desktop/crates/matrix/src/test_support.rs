@@ -168,7 +168,7 @@ impl HomeServer {
             for stream in listener.incoming().flatten() {
                 let state = Arc::clone(&shared);
                 std::thread::spawn(move || {
-                    let Some(request) = Request::read(&stream) else { return };
+                    let Some(request) = DeviceRequest::read(&stream) else { return };
                     // Attente courte d'une synchronisation sans nouveauté : évite une boucle serrée sans ralentir les tests.
                     for _ in 0..10 {
                         if !request.path.ends_with("/sync") || state.lock().expect("état").has_news(&request.device) {
@@ -215,7 +215,7 @@ impl ServerState {
         self.stale = self.known.clone();
     }
 
-    fn answer(&mut self, request: &Request) -> Option<Value> {
+    fn answer(&mut self, request: &DeviceRequest) -> Option<Value> {
         let (user, body) = (request.device.0.clone(), &request.body);
         let path = request.path.strip_prefix("/_matrix/client/").unwrap_or(&request.path);
         let path = path.split_once('/').map_or(path, |(_, path)| path);
@@ -298,13 +298,13 @@ impl ServerState {
 }
 
 /// Requête HTTP/1.1 à `Content-Length` ; l'appareil est lu dans le jeton factice de [`seed_device`].
-struct Request {
+struct DeviceRequest {
     path: String,
     device: (String, String),
     body: Value,
 }
 
-impl Request {
+impl DeviceRequest {
     fn read(stream: &TcpStream) -> Option<Self> {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -328,4 +328,65 @@ impl Request {
         reader.read_exact(&mut body).ok()?;
         Some(Self { path, device, body: serde_json::from_slice(&body).unwrap_or(Value::Null) })
     }
+}
+
+/// Requête reçue par [`fake_server`].
+#[derive(Debug, Clone)]
+pub(crate) struct Request {
+    pub method: String,
+    pub target: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).unwrap_or_default()
+    }
+}
+
+pub(crate) type Requests = std::sync::Arc<std::sync::Mutex<Vec<Request>>>;
+
+/// Faux homeserver sur la boucle locale : note chaque requête et répond ce que dit `answer` (code et corps JSON). Matrix 1.16 est
+/// annoncé d'office. Rien ne sort de la machine.
+pub(crate) fn fake_server(answer: impl Fn(&Request) -> (u16, serde_json::Value) + Send + Sync + 'static) -> (String, Requests) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port local");
+    let url = format!("http://{}", listener.local_addr().expect("adresse"));
+    let requests = Requests::default();
+    let (seen, answer) = (Arc::clone(&requests), Arc::new(answer));
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (seen, answer) = (Arc::clone(&seen), Arc::clone(&answer));
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(&stream);
+                let (mut line, mut length, mut content_type) = (String::new(), 0, String::new());
+                let _ = reader.read_line(&mut line);
+                for header in reader.by_ref().lines().map_while(Result::ok).take_while(|header| !header.is_empty()) {
+                    let (name, value) = header.split_once(':').unwrap_or_default();
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap_or(0),
+                        "content-type" => content_type = value.trim().to_owned(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let mut words = line.split_whitespace().map(str::to_owned);
+                let (method, target) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+                let request = Request { method, target, content_type, body };
+                let (status, body) = if request.target.contains("/_matrix/client/versions") {
+                    (200, serde_json::json!({ "versions": ["v1.1", "v1.11", "v1.16"] }))
+                } else {
+                    seen.lock().expect("requêtes").push(request.clone());
+                    answer(&request)
+                };
+                let body = body.to_string();
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close", body.len());
+                let _ = (&stream).write_all(format!("{head}\r\n\r\n{body}").as_bytes());
+            });
+        }
+    });
+    (url, requests)
 }

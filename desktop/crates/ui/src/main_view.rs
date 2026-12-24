@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use domain::{
     auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
-    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, VerificationCommand,
+    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId, VerificationCommand,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -34,9 +34,11 @@ use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
 use crate::room_dialog::RoomDialog;
 use crate::theme_gpui::Palette;
 
+mod members;
 mod rooms;
 mod security;
 
+use members::MembersPanel;
 use security::SecurityPanel;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
@@ -172,6 +174,14 @@ pub enum MainEvent {
     Verification(VerificationCommand),
     /// Exporter ou importer les clés de salon ; le résultat revient par [`MainView::finish_key_file`].
     KeyFile(Handoff<KeyFileRequest>),
+    /// Suivre les membres de ce salon (panneau ouvert), ou plus aucun.
+    WatchMembers(Option<RoomId>),
+    /// Télécharger ces photos de membres (`mxc://…`), devenues visibles.
+    LoadMemberAvatars(Vec<String>),
+    /// Statut, bio et bannière d'un membre, pour sa carte.
+    LoadMemberCard(UserId),
+    /// Trouver ou créer le message direct avec cette personne.
+    OpenDirect(UserId),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -197,6 +207,19 @@ pub fn classify_pick<E1, E2>(
         Ok(Ok(None)) => PickResult::Cancelled,
         Ok(Err(_)) | Err(_) => PickResult::Unavailable,
     }
+}
+
+/// Image affichable à partir de ses octets ; `None` si le format n'est pas reconnu. Le décodage est fait par le toolkit au
+/// premier affichage.
+pub(crate) fn decodable_image(bytes: &Arc<Vec<u8>>) -> Option<Arc<Image>> {
+    let format = match sniff_image_format(bytes)? {
+        ImageKind::Png => ImageFormat::Png,
+        ImageKind::Jpeg => ImageFormat::Jpeg,
+        ImageKind::Gif => ImageFormat::Gif,
+        ImageKind::Webp => ImageFormat::Webp,
+        ImageKind::Bmp => ImageFormat::Bmp,
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes.as_ref().clone())))
 }
 
 /// Ce qu'il faut pour dessiner un média dans une ligne (calculé hors de l'arbre d'éléments).
@@ -392,6 +415,7 @@ pub struct MainView {
     marked_read: HashMap<RoomId, u32>,
     /// Vérification d'appareil et fichiers de clés.
     security: SecurityPanel,
+    members: MembersPanel,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -477,6 +501,7 @@ impl MainView {
             pending_invites: HashSet::new(),
             marked_read: HashMap::new(),
             security: SecurityPanel::new(window, cx),
+            members: MembersPanel::new(window, cx),
         }
     }
 
@@ -508,6 +533,7 @@ impl MainView {
         if let (Some(selected), RoomsState::Ready(list)) = (self.timeline.room(), &rooms) {
             if !list.iter().any(|r| &r.id == selected) {
                 self.timeline.clear();
+                self.watch_members(cx);
             }
         }
         self.rooms = rooms;
@@ -716,6 +742,7 @@ impl MainView {
     /// Présence d'un seul utilisateur : ne redessine que si elle a changé (pas de rechargement de la timeline).
     pub fn apply_presence(&mut self, user_id: &str, state: Presence, cx: &mut Context<Self>) {
         if self.timeline.set_presence(user_id, state) {
+            self.members.presence_changed();
             cx.notify();
         }
     }
@@ -776,6 +803,7 @@ impl MainView {
         } else {
             cx.emit(MainEvent::SelectRoom(id));
         }
+        self.watch_members(cx);
         self.sync_composer(cx);
         cx.notify();
     }
@@ -889,22 +917,12 @@ impl MainView {
         cx.notify();
     }
 
-    /// Construit (hors rendu) l'image décodable d'un média dont les octets viennent d'arriver. Le décodage
-    /// lui-même est fait par le toolkit au premier affichage ; un format non reconnu a déjà été refusé
-    /// par le domaine (`TimelineState` le range en échec).
+    /// Construit (hors rendu) l'image décodable d'un média dont les octets viennent d'arriver. Un format non reconnu a
+    /// déjà été refusé par le domaine (`TimelineState` le range en échec).
     fn ingest_image(&mut self, key: &str) {
-        let Some(bytes) = self.timeline.media_bytes(key) else {
-            return;
-        };
-        let format = match sniff_image_format(bytes) {
-            Some(ImageKind::Png) => ImageFormat::Png,
-            Some(ImageKind::Jpeg) => ImageFormat::Jpeg,
-            Some(ImageKind::Gif) => ImageFormat::Gif,
-            Some(ImageKind::Webp) => ImageFormat::Webp,
-            Some(ImageKind::Bmp) => ImageFormat::Bmp,
-            None => return,
-        };
-        self.images.insert(key.to_owned(), Arc::new(Image::from_bytes(format, bytes.as_ref().clone())));
+        if let Some(image) = self.timeline.media_bytes(key).and_then(decodable_image) {
+            self.images.insert(key.to_owned(), image);
+        }
     }
 
     /// Le salon ouvert et lu jusqu'en bas n'a pas de non-lus. Un compteur publié par une synchronisation est calculé
@@ -2584,6 +2602,7 @@ impl MainView {
             .gap_1()
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
             .children(self.open_room_buttons(&room, cx))
+            .child(self.members_button(cx))
             .test_support()
             .aria_label(SharedString::from(title));
 
@@ -2919,6 +2938,8 @@ impl Render for MainView {
             .child(sidebar)
             .child(center)
             .children(self.room_dialog(cx))
+            .children(self.members_panel(cx))
+            .children(self.member_card(cx))
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
             .children(self.settings.clone())

@@ -1318,3 +1318,34 @@ async fn two_devices_verify_each_other_by_comparing_emojis() {
     old_sync.stop().await;
     new_sync.stop().await;
 }
+
+/// GH64 — la liste complète du panneau est celle du client web, qui la demande par `/joined_members`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn the_member_list_is_the_one_the_web_client_asks_for() {
+    use domain::{MembersStatus, MembersUpdate};
+    use matrix_sdk::ruma::api::client::membership::joined_members::v3::Request as JoinedMembers;
+    let (alice_account, bob_account) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let (alice, bob) = (sign_in(&alice_account, dirs.0.path()).await, sign_in(&bob_account, dirs.1.path()).await);
+    let room = encrypted_room(&alice, &bob).await;
+    let expected: Vec<String> = alice.send(JoinedMembers::new(room.clone())).await.expect("joined_members").joined.keys().map(ToString::to_string).collect();
+
+    let (tx, mut updates) = unbounded_channel();
+    let (_avatars, asked) = unbounded_channel();
+    let task = tokio::spawn(matrix::run_members(alice, RoomId::from(room.as_str()), asked, Arc::new(MediaCache::new()), move |update| {
+        let _ = tx.send(update);
+    }));
+    let complete = async {
+        loop {
+            if let Some(MembersUpdate::List { members, status: MembersStatus::Complete, .. }) = updates.recv().await {
+                return members;
+            }
+        }
+    };
+    let mut members: Vec<String> =
+        tokio::time::timeout(WAIT, complete).await.expect("liste complète").iter().map(|member| member.user_id.to_string()).collect();
+    task.abort();
+    members.sort();
+    assert_eq!(members, expected);
+}

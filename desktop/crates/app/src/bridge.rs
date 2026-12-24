@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{
-    KeyFileReport, KeyFileRequest, LoginRequest, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate, VerificationCommand,
-    VerificationUpdate,
+    KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate,
+    UserId, VerificationCommand, VerificationUpdate,
 };
 use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
 use tokio::runtime::Runtime;
@@ -72,6 +72,25 @@ impl VerificationHandle {
 }
 
 impl Drop for VerificationHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Suivi des membres du salon affiché : le lâcher l'interrompt.
+pub struct MembersHandle {
+    task: JoinHandle<()>,
+    avatars: mpsc::UnboundedSender<Vec<String>>,
+}
+
+impl MembersHandle {
+    /// Demande des photos ; elles arrivent avec les autres mises à jour.
+    pub fn load_avatars(&self, avatars: Vec<String>) {
+        let _ = self.avatars.send(avatars);
+    }
+}
+
+impl Drop for MembersHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -230,6 +249,26 @@ impl Bridge {
             let _ = tx.send(update);
         }));
         (rx, VerificationHandle { task, commands })
+    }
+
+    /// Suit les membres de `room` ; les mises à jour arrivent sur le receveur.
+    pub fn watch_members(&self, client: Client, room: RoomId) -> (mpsc::UnboundedReceiver<MembersUpdate>, MembersHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (avatars, asked) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(matrix::run_members(client, room, asked, Arc::clone(&self.media_cache), move |update| {
+            let _ = tx.send(update);
+        }));
+        (rx, MembersHandle { task, avatars })
+    }
+
+    pub fn member_card(&self, client: Client, user: UserId) -> oneshot::Receiver<Result<MemberCardVm, String>> {
+        let cache = Arc::clone(&self.media_cache);
+        self.run(async move { Ok(matrix::member_card(&client, &cache, &user).await) })
+    }
+
+    /// Message direct avec `user`, créé s'il n'existe pas.
+    pub fn open_direct(&self, client: Client, user: UserId) -> oneshot::Receiver<Result<RoomId, String>> {
+        self.run(async move { matrix::open_direct(&client, &user).await })
     }
 
     /// Ouvre la timeline d'un salon sur Tokio ; les mises à jour arrivent sur le receveur.
