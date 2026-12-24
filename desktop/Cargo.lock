@@ -1943,6 +1943,9 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.67.0"
+dependencies = [
+ "markdown",
+]
 
 [[package]]
 name = "downcast-rs"

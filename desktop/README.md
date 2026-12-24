@@ -7,19 +7,20 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
 - État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (26 fonctions prouvées OK sur 62 lignes de
-  référence, 24 absentes, 11 différentes, 1 non mesurée).
+  référence, 23 absentes, 12 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 314 tests, 15 ignorés (réseau/homeserver)
+cargo test --locked                        # 341 tests, 15 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
 ./target/debug/waifu-desktop --demo-reply      # idem, avec réponse, mention, lien et autocomplétion @
 ./target/debug/waifu-desktop --demo-settings   # démonstration hors ligne : fenêtre « Paramètres »
+./target/debug/waifu-desktop --demo-markdown   # idem, avec un message mis en forme ouvert en entier
 ./target/debug/waifu-desktop --version
 ```
 
@@ -43,6 +44,7 @@ utilisateur.
 - édition (`m.replace`), suppression (`m.room.redaction`), pièces jointes chiffrées, indicateurs de frappe, accusés de lecture ;
 - réponses avec message cité, mentions `@` avec autocomplétion, copie d'un message, liens http(s) ouverts dans le navigateur ;
 - fenêtre « Paramètres » : thème, accent, waifu, indicateur de frappe, session non gardée, version ;
+- messages mis en forme (Markdown GFM, blocs de code colorés), envoyés avec `formatted_body` ; HTML reçu réduit à une liste blanche ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.

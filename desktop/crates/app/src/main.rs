@@ -62,6 +62,8 @@ const DEMO_PICKER_FLAG: &str = "--demo-picker";
 const DEMO_REPLY_FLAG: &str = "--demo-reply";
 /// Variante : comme `--demo-timeline`, fenêtre « Paramètres » ouverte (rien n'est enregistré).
 const DEMO_SETTINGS_FLAG: &str = "--demo-settings";
+/// Démonstration du Markdown : deux messages mis en forme, le second ouvert en entier.
+const DEMO_MARKDOWN_FLAG: &str = "--demo-markdown";
 /// Banc W06 : fait défiler 5 000 messages de démonstration dans une vraie fenêtre, imprime les intervalles entre rendus
 /// (médiane / p95 / max) et le nombre de lignes construites par rendu, puis quitte. Ni réseau, ni client Matrix.
 const BENCH_TIMELINE_FLAG: &str = "--bench-timeline";
@@ -81,10 +83,18 @@ fn main() -> ExitCode {
     let demo_picker = args.iter().any(|arg| arg == DEMO_PICKER_FLAG);
     let demo_reply = args.iter().any(|arg| arg == DEMO_REPLY_FLAG);
     let demo_settings = args.iter().any(|arg| arg == DEMO_SETTINGS_FLAG);
+    let demo_markdown = args.iter().any(|arg| arg == DEMO_MARKDOWN_FLAG);
     let demo_viewer = args.iter().any(|arg| arg == DEMO_VIEWER_FLAG);
     let demo_media = demo_viewer || args.iter().any(|arg| arg == DEMO_MEDIA_FLAG);
     let demo_send = args.iter().any(|arg| arg == DEMO_SEND_FLAG);
-    let demo_timeline = demo_reply || demo_settings || demo_presence || demo_picker || demo_media || demo_send || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
+    let demo_timeline = demo_reply
+        || demo_settings
+        || demo_markdown
+        || demo_presence
+        || demo_picker
+        || demo_media
+        || demo_send
+        || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
     let bench_timeline = args.iter().any(|arg| arg == BENCH_TIMELINE_FLAG);
     let demo = bench_timeline || demo_timeline || args.iter().any(|arg| arg == DEMO_FLAG);
 
@@ -144,6 +154,8 @@ fn main() -> ExitCode {
                         MainView::demo_reply(window, cx)
                     } else if demo_settings {
                         MainView::demo_settings(window, cx)
+                    } else if demo_markdown {
+                        MainView::demo_markdown(window, cx)
                     } else if demo_picker {
                         MainView::demo_picker(window, cx)
                     } else if demo_presence {

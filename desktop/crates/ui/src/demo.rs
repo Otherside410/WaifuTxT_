@@ -69,6 +69,40 @@ pub fn reply_events() -> Vec<EventVm> {
     vec![question, answer]
 }
 
+/// Message mis en forme de démonstration : un exemplaire de chaque bloc.
+pub const DEMO_MARKDOWN: &str = "# Notes de version
+
+Le rendu **gras**, *italique*, ~~barré~~ et `code` ; détails sur [la spécification](https://spec.matrix.org/latest/).
+
+- une puce
+- [x] une tâche faite
+  1. un sous-élément numéroté
+
+> Une citation,
+> sur deux lignes.
+
+| Langage | Coloré |
+|---|---|
+| Rust | oui |
+| Inconnu | **non** |
+
+```rust
+// Salue `name`.
+fn greet(name: &str) -> String {
+    let count = 42;
+    format!(\"Bonjour {name} ×{count}\")
+}
+```";
+
+/// Deux messages mis en forme, à la suite de la page : l'un tient sur une ligne, l'autre non.
+pub fn markdown_events() -> Vec<EventVm> {
+    ["Réponse courte : **oui**, voir `README.md` et https://spec.matrix.org", DEMO_MARKDOWN]
+        .into_iter()
+        .enumerate()
+        .map(|(n, body)| EventVm { body: body.to_owned(), blocks: domain::message_blocks(body), ..demo_event(DEMO_MESSAGES + n) })
+        .collect()
+}
+
 fn demo_event(rank: usize) -> EventVm {
     // Un message sur quatre est de moi : ceux-là peuvent être modifiés ou supprimés.
     let own = rank % 4 == 3;
@@ -105,6 +139,7 @@ fn demo_event(rank: usize) -> EventVm {
         } else {
             Vec::new()
         },
+        blocks: Vec::new(),
         media: None,
         reply: None,
         mentions: Vec::new(),
@@ -168,6 +203,7 @@ fn media_event(
         is_own: own,
         edited: false,
         read_by: Vec::new(),
+        blocks: Vec::new(),
         media: Some(media),
         reply: None,
         mentions: Vec::new(),

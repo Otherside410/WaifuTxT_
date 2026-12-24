@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod error;
+mod html;
 pub mod media;
 pub mod recovery;
 pub mod rooms;
