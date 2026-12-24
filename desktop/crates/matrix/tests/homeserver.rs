@@ -1231,3 +1231,90 @@ async fn rooms_spaces_and_direct_messages_are_managed_through_room_commands() {
     alice_sync.stop().await;
     bob_sync.stop().await;
 }
+
+/// T16 — vérification par émojis (GH60) entre deux appareils d'alice : demande, acceptation, même suite d'émojis, confirmation des
+///       deux côtés ; le nouvel appareil est ensuite signé par l'identité du compte. **Recrée la signature croisée du compte
+///       alice** du serveur de test (son mot de passe est demandé par le serveur pour cela).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn two_devices_verify_each_other_by_comparing_emojis() {
+    use domain::{VerificationCommand, VerificationStage, VerificationUpdate, VerificationVm};
+    use matrix_sdk::ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
+
+    struct Side {
+        commands: UnboundedSender<VerificationCommand>,
+        updates: UnboundedReceiver<VerificationUpdate>,
+        task: JoinHandle<()>,
+    }
+    impl Side {
+        fn start(client: &Client) -> Self {
+            let (commands, command_rx) = unbounded_channel();
+            let (tx, updates) = unbounded_channel();
+            let task = tokio::spawn(matrix::run_verifications(client.clone(), command_rx, move |update| {
+                let _ = tx.send(update);
+            }));
+            Self { commands, updates, task }
+        }
+        async fn until(&mut self, what: &str, wanted: impl Fn(&VerificationStage) -> bool) -> VerificationVm {
+            loop {
+                match tokio::time::timeout(WAIT, self.updates.recv()).await.unwrap_or_else(|_| panic!("délai dépassé : {what}")) {
+                    Some(VerificationUpdate::Progress(vm)) if wanted(&vm.stage) => return vm,
+                    Some(VerificationUpdate::Progress(VerificationVm { stage: VerificationStage::Cancelled(reason), .. })) => panic!("{what} : {reason}"),
+                    Some(VerificationUpdate::Failed(message)) => panic!("{what} : {message}"),
+                    Some(_) => {}
+                    None => panic!("tâche terminée : {what}"),
+                }
+            }
+        }
+    }
+
+    let (account, _) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let old = sign_in(&account, dirs.0.path()).await;
+    if let Err(err) = old.encryption().bootstrap_cross_signing(None).await {
+        let session = err.as_uiaa_response().unwrap_or_else(|| panic!("signature croisée : {err}")).session.clone();
+        let me = old.user_id().expect("alice").to_string();
+        let mut password = Password::new(UserIdentifier::Matrix(MatrixUserIdentifier::new(me)), account.password.clone());
+        password.session = session;
+        old.encryption().bootstrap_cross_signing(Some(AuthData::Password(password))).await.expect("signature croisée");
+    }
+    let mut old_side = Side::start(&old);
+    let old_sync = Sync::start(&old);
+    let new = sign_in(&account, dirs.1.path()).await;
+    let mut new_side = Side::start(&new);
+    let mut new_sync = Sync::start(&new);
+    let _ = new_sync.first_server_snapshot().await;
+
+    // L'ancien appareil doit connaître le nouveau, sinon sa demande est ignorée.
+    let (me, new_id) = (old.user_id().expect("alice").to_owned(), new.device_id().expect("appareil").to_owned());
+    let started = Instant::now();
+    while old.encryption().get_device(&me, &new_id).await.expect("store").is_none() {
+        assert!(started.elapsed() < WAIT, "nouvel appareil inconnu de l'ancien");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    new_side.commands.send(VerificationCommand::StartOwn).expect("tâche");
+    let asked = old_side.until("demande reçue", |stage| *stage == VerificationStage::Requested).await;
+    old_side.commands.send(VerificationCommand::Accept(asked.flow.clone())).expect("tâche");
+    let compare = |stage: &VerificationStage| matches!(stage, VerificationStage::Compare { .. });
+    let (on_old, on_new) = (old_side.until("émojis (ancien)", compare).await, new_side.until("émojis (nouveau)", compare).await);
+    assert_eq!(on_old.stage, on_new.stage, "les deux écrans montrent la même suite");
+    old_side.commands.send(VerificationCommand::Confirm(asked.flow.clone())).expect("tâche");
+    new_side.commands.send(VerificationCommand::Confirm(asked.flow)).expect("tâche");
+    old_side.until("terminé (ancien)", |stage| *stage == VerificationStage::Done).await;
+    new_side.until("terminé (nouveau)", |stage| *stage == VerificationStage::Done).await;
+
+    let started = Instant::now();
+    loop {
+        new.encryption().request_user_identity(&me).await.expect("identité");
+        if new.encryption().get_own_device().await.expect("store").expect("appareil").is_cross_signed_by_owner() {
+            break;
+        }
+        assert!(started.elapsed() < WAIT, "nouvel appareil jamais signé");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    old_side.task.abort();
+    new_side.task.abort();
+    old_sync.stop().await;
+    new_sync.stop().await;
+}

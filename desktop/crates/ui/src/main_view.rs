@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use domain::{
     auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
-    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind,
+    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, VerificationCommand,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -35,6 +35,9 @@ use crate::room_dialog::RoomDialog;
 use crate::theme_gpui::Palette;
 
 mod rooms;
+mod security;
+
+use security::SecurityPanel;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 /// Hauteur **constante** d'une ligne de message : prérequis de la virtualisation (`uniform_list`).
@@ -114,24 +117,27 @@ pub enum RoomsState {
     Failed(String),
 }
 
-/// Transfère la clé de récupération à l'application **une seule fois** : un événement GPUI est
-/// passé par référence, et `RecoveryKey` ne se clone pas.
-pub struct KeyHandoff(RefCell<Option<RecoveryKey>>);
+/// Transfère un secret à l'application **une seule fois** : un événement GPUI est passé par référence, et un secret
+/// (`RecoveryKey`, `Passphrase`) ne se clone pas.
+pub struct Handoff<T>(RefCell<Option<T>>);
 
-impl KeyHandoff {
-    fn new(key: RecoveryKey) -> Self {
-        Self(RefCell::new(Some(key)))
+/// Transfert de la clé de récupération.
+pub type KeyHandoff = Handoff<RecoveryKey>;
+
+impl<T> Handoff<T> {
+    fn new(secret: T) -> Self {
+        Self(RefCell::new(Some(secret)))
     }
 
-    /// Récupère la clé ; `None` si elle a déjà été prise.
-    pub fn take(&self) -> Option<RecoveryKey> {
+    /// Récupère le secret ; `None` s'il a déjà été pris.
+    pub fn take(&self) -> Option<T> {
         self.0.borrow_mut().take()
     }
 }
 
-impl fmt::Debug for KeyHandoff {
+impl<T> fmt::Debug for Handoff<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeyHandoff(<masquée>)")
+        f.write_str("Handoff(<masqué>)")
     }
 }
 
@@ -162,6 +168,10 @@ pub enum MainEvent {
     ToggleReaction { room: RoomId, event_id: EventId, key: String },
     /// Opération sur les salons ; son résultat revient par [`MainView::finish_room_command`].
     Room(RoomCommand),
+    /// Demander, accepter, confirmer ou annuler une vérification ; les étapes reviennent par [`MainView::apply_verification`].
+    Verification(VerificationCommand),
+    /// Exporter ou importer les clés de salon ; le résultat revient par [`MainView::finish_key_file`].
+    KeyFile(Handoff<KeyFileRequest>),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -380,6 +390,8 @@ pub struct MainView {
     pending_invites: HashSet<RoomId>,
     /// Salons que l'on vient de marquer lus, avec leur compteur d'avant (voir `reconcile_rooms`).
     marked_read: HashMap<RoomId, u32>,
+    /// Vérification d'appareil et fichiers de clés.
+    security: SecurityPanel,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -464,6 +476,7 @@ impl MainView {
             dialog_focus: cx.focus_handle(),
             pending_invites: HashSet::new(),
             marked_read: HashMap::new(),
+            security: SecurityPanel::new(window, cx),
         }
     }
 
@@ -2848,7 +2861,7 @@ impl Render for MainView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_recovery(cx)))
             }));
 
-        let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(
+        let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(self.security_button(cx)).child(
             Button::new("settings-open")
                 .label("Paramètres")
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
@@ -2910,5 +2923,7 @@ impl Render for MainView {
             .children(self.media_viewer(cx))
             .children(self.settings.clone())
             .children(self.message_reader(cx))
+            .children(self.security_window(cx))
+            .children(self.verification_window(cx))
     }
 }

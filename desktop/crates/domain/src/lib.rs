@@ -5,6 +5,7 @@ use std::fmt;
 mod connection;
 mod event;
 mod highlight;
+mod keys;
 mod markup;
 mod media;
 mod recovery;
@@ -12,6 +13,7 @@ mod room;
 mod session;
 mod settings;
 mod text;
+mod verification;
 
 pub use connection::ConnectionState;
 pub use event::{
@@ -22,6 +24,9 @@ pub use event::{
     TYPING_IDLE_MS, TYPING_RESEND_MS, UNDECRYPTABLE_PLACEHOLDER,
 };
 pub use highlight::{highlight, Token};
+pub use keys::{
+    validate_key_file, KeyFileAction, KeyFileReport, KeyFileRequest, Passphrase, KEY_FILE_NAME, MIN_PASSPHRASE_CHARS,
+};
 pub use markup::{
     formatted_message, is_mention_link, list_marker, markdown_blocks, mention_spans, message_blocks, needs_full_view, preview, trim_blocks, Block, Span, Style, MAX_NESTING,
 };
@@ -41,6 +46,10 @@ pub use settings::{Settings, ThemeMode, TypingStyle, WaifuId, DEFAULT_ACCENT};
 pub use text::{
     auto_capital, find_links, find_mentions, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview,
     rich_text, web_url, MemberVm, Mention, RichText, SpanKind, MAX_MENTION_SUGGESTIONS,
+};
+
+pub use verification::{
+    validate_user_id, SasEmoji, VerificationCommand, VerificationPeer, VerificationStage, VerificationUpdate, VerificationVm,
 };
 
 macro_rules! string_id {

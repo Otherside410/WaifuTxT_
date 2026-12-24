@@ -6,15 +6,15 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Pile : `gpui-kit 0.9.1` (rendu), `matrix-sdk 0.19.1` + `matrix-sdk-ui 0.19.1` (protocole, E2EE), Tokio 1.x (réseau).
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
-- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (33 fonctions prouvées OK sur 62 lignes de
-  référence, 18 absentes, 10 différentes, 1 non mesurée).
+- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (35 fonctions prouvées OK sur 62 lignes de
+  référence, 16 absentes, 10 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 370 tests, 16 ignorés (réseau/homeserver)
+cargo test --locked                        # 398 tests, 17 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
@@ -22,6 +22,7 @@ cargo test --locked                        # 370 tests, 16 ignorés (réseau/hom
 ./target/debug/waifu-desktop --demo-settings   # démonstration hors ligne : fenêtre « Paramètres »
 ./target/debug/waifu-desktop --demo-markdown   # idem, avec un message mis en forme ouvert en entier
 ./target/debug/waifu-desktop --demo-rooms      # idem, avec le rail des espaces, une invitation et les boutons de gestion
+./target/debug/waifu-desktop --demo-verification   # idem, avec la comparaison d'émojis ouverte
 ./target/debug/waifu-desktop --version
 ```
 
@@ -47,6 +48,7 @@ utilisateur.
 - fenêtre « Paramètres » : thème, accent, waifu, indicateur de frappe, session non gardée, version ;
 - messages mis en forme (Markdown GFM, blocs de code colorés), envoyés avec `formatted_body` ; HTML reçu réduit à une liste blanche ;
 - gestion des salons : espaces, création, renommage, départ, invitations, messages directs, tout marquer lu ;
+- vérification d'un appareil ou d'une personne par émojis ; export et import des clés de salon au format d'Element ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.
