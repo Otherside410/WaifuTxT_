@@ -8,6 +8,7 @@ mod media;
 mod recovery;
 mod room;
 mod session;
+mod settings;
 mod text;
 
 pub use connection::ConnectionState;
@@ -27,6 +28,7 @@ pub use media::{
 pub use recovery::{validate_recovery_key, KeyStatus, RecoveryKey};
 pub use room::{initials, sort_rooms, RoomKind, RoomVm};
 pub use session::{validate_login, LoginField, LoginRequest, Session, ValidationError};
+pub use settings::{Settings, ThemeMode, TypingStyle, WaifuId, DEFAULT_ACCENT};
 pub use text::{
     auto_capital, find_links, find_mentions, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview,
     rich_text, web_url, MemberVm, Mention, RichText, SpanKind, MAX_MENTION_SUGGESTIONS,

@@ -6,19 +6,20 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Pile : `gpui-kit 0.9.1` (rendu), `matrix-sdk 0.19.1` + `matrix-sdk-ui 0.19.1` (protocole, E2EE), Tokio 1.x (réseau).
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
-- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (22 fonctions prouvées OK sur 62 lignes de
-  référence, 25 absentes, 14 différentes, 1 non mesurée).
+- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (26 fonctions prouvées OK sur 62 lignes de
+  référence, 24 absentes, 11 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 294 tests, 15 ignorés (réseau/homeserver)
+cargo test --locked                        # 312 tests, 15 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
 ./target/debug/waifu-desktop --demo-reply      # idem, avec réponse, mention, lien et autocomplétion @
+./target/debug/waifu-desktop --demo-settings   # démonstration hors ligne : fenêtre « Paramètres »
 ./target/debug/waifu-desktop --version
 ```
 
@@ -41,6 +42,7 @@ utilisateur.
 - timeline en temps réel, pagination vers le haut, écho local d'envoi avec échec visible et réessai ;
 - édition (`m.replace`), suppression (`m.room.redaction`), pièces jointes chiffrées, indicateurs de frappe, accusés de lecture ;
 - réponses avec message cité, mentions `@` avec autocomplétion, copie d'un message, liens http(s) ouverts dans le navigateur ;
+- fenêtre « Paramètres » : thème, accent, waifu, indicateur de frappe, session non gardée, version ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.

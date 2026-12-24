@@ -11,6 +11,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use domain::{Session, UserId};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -25,6 +26,8 @@ const KEY_FILE: &str = "store.key";
 const HOMESERVER_FILE: &str = "homeserver";
 /// Clé de la valeur personnalisée du store qui contient la session sérialisée.
 const SESSION_KEY: &[u8] = b"waifu.matrix_session";
+/// Attente maximale de la déconnexion côté serveur quand l'application se ferme ou démarre.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEVICE_NAME: &str = "WaifuChat (natif)";
 
 /// Abonne le cache d'événements du client aux réponses de synchronisation (D-W05-1).
@@ -251,6 +254,35 @@ pub async fn sign_in(
     Ok((client, session))
 }
 
+/// Connexion dont rien n'est écrit sur le disque : état, clés et jeton restent en mémoire et disparaissent avec le client.
+pub async fn sign_in_volatile(homeserver: &str, user: &str, password: &str) -> Result<(Client, Session)> {
+    let homeserver = homeserver.trim();
+    if homeserver.is_empty() {
+        return Err(MatrixError::InvalidHomeserver);
+    }
+    let client = Client::builder()
+        .server_name_or_homeserver_url(homeserver)
+        .with_encryption_settings(encryption_settings())
+        .build()
+        .await?;
+    let session = login(&client, user, password).await?;
+    Ok((client, session))
+}
+
+/// Déconnecte côté serveur, sans insister : hors ligne, l'appareil reste simplement dans la liste des sessions du compte.
+pub async fn revoke(client: &Client) {
+    let _ = tokio::time::timeout(REVOKE_TIMEOUT, client.matrix_auth().logout()).await;
+}
+
+/// Oublie la session gardée sur le disque sans l'ouvrir à l'utilisateur : déconnexion côté serveur si possible, puis purge.
+/// Sans effet s'il n'y en a pas.
+pub async fn forget_session(data_dir: &Path) -> Result<()> {
+    if let Ok(Some((client, _))) = resume(data_dir).await {
+        revoke(&client).await;
+    }
+    purge_local_session(data_dir)
+}
+
 /// Reprise au démarrage : `Ok(None)` s'il n'y a pas de session enregistrée. **Ne touche pas au réseau** :
 /// une session valide sur disque s'ouvre serveur arrêté ; la synchronisation rattrape ensuite (D5/S1).
 pub async fn resume(data_dir: &Path) -> Result<Option<(Client, Session)>> {
@@ -438,5 +470,72 @@ mod tests {
         let dir = temp_dir("garbage");
         assert!(build_client("http://", &dir).await.is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Faux homeserver sur la boucle locale : accepte toute connexion et note les requêtes reçues.
+    fn login_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port local");
+        let url = format!("http://{}", listener.local_addr().expect("adresse"));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let (mut request, mut length) = (String::new(), 0);
+                let _ = reader.read_line(&mut request);
+                for line in reader.by_ref().lines().map_while(std::result::Result::ok).take_while(|line| !line.is_empty()) {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0; length]);
+                let body = if request.contains("/versions") {
+                    r#"{"versions":["v1.1","v1.11"]}"#
+                } else if request.contains("/login") {
+                    r#"{"user_id":"@alice:localhost","device_id":"VOLATILE","access_token":"jeton-de-test-factice"}"#
+                } else {
+                    "{}"
+                };
+                seen.lock().expect("requêtes").push(request);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close", body.len());
+                let _ = (&stream).write_all(format!("{head}\r\n\r\n{body}").as_bytes());
+            }
+        });
+        (url, requests)
+    }
+
+    fn logouts(requests: &std::sync::Mutex<Vec<String>>) -> usize {
+        requests.lock().expect("requêtes").iter().filter(|request| request.contains("/logout")).count()
+    }
+
+    #[tokio::test]
+    async fn a_volatile_session_works_and_is_closed_on_the_server() {
+        let (url, requests) = login_server();
+        let (client, session) = sign_in_volatile(&url, "alice", "mot-de-passe-de-test").await.expect("connexion");
+        assert_eq!((session.user_id.as_str(), session.device_id.as_str()), ("@alice:localhost", "VOLATILE"));
+        assert!(client.event_cache().has_subscribed(), "mêmes services qu'une session gardée");
+        assert_eq!(logouts(&requests), 0);
+        revoke(&client).await;
+        assert_eq!(logouts(&requests), 1);
+        assert!(matches!(sign_in_volatile(" ", "alice", "x").await, Err(MatrixError::InvalidHomeserver)));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_session_revokes_it_then_erases_it_even_offline() {
+        use crate::test_support::{seed_store, temp_dir, DEAD_HOMESERVER};
+        let (url, requests) = login_server();
+        for (name, homeserver, expected) in [("forget-online", url.as_str(), 1), ("forget-offline", DEAD_HOMESERVER, 1)] {
+            let dir = temp_dir(name);
+            seed_store(&dir, homeserver).await;
+            fs::write(dir.join("reglages.txt"), "garder_session=non").expect("fichier voisin");
+            forget_session(&dir).await.expect("oubli");
+            assert_eq!(logouts(&requests), expected, "{name}");
+            assert!(!session_dir(&dir).exists(), "{name}");
+            assert!(dir.join("reglages.txt").exists(), "seule la session est effacée");
+            assert!(resume(&dir).await.expect("sans erreur").is_none());
+            forget_session(&dir).await.expect("déjà oubliée : sans effet");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

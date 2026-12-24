@@ -14,7 +14,8 @@ pub mod timeline;
 mod test_support;
 
 pub use client::{
-    build_client, login, logout, open_stored_client, purge_local_session, remember_homeserver, restore, resume, sign_in, stored_homeserver,
+    build_client, forget_session, login, logout, open_stored_client, purge_local_session, remember_homeserver, restore, resume, revoke,
+    sign_in, sign_in_volatile, stored_homeserver,
 };
 pub use matrix_sdk::Client;
 pub use error::{MatrixError, Result};

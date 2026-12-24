@@ -2,6 +2,7 @@
 
 mod bridge;
 mod root;
+mod settings;
 mod update;
 
 use std::path::PathBuf;
@@ -59,6 +60,8 @@ const DEMO_PRESENCE_FLAG: &str = "--demo-presence";
 const DEMO_PICKER_FLAG: &str = "--demo-picker";
 /// Démonstration des réponses et mentions : réponse reçue, réponse en cours et autocomplétion `@` ouverte.
 const DEMO_REPLY_FLAG: &str = "--demo-reply";
+/// Variante : comme `--demo-timeline`, fenêtre « Paramètres » ouverte (rien n'est enregistré).
+const DEMO_SETTINGS_FLAG: &str = "--demo-settings";
 /// Banc W06 : fait défiler 5 000 messages de démonstration dans une vraie fenêtre, imprime les intervalles entre rendus
 /// (médiane / p95 / max) et le nombre de lignes construites par rendu, puis quitte. Ni réseau, ni client Matrix.
 const BENCH_TIMELINE_FLAG: &str = "--bench-timeline";
@@ -77,10 +80,11 @@ fn main() -> ExitCode {
     let demo_presence = args.iter().any(|arg| arg == DEMO_PRESENCE_FLAG);
     let demo_picker = args.iter().any(|arg| arg == DEMO_PICKER_FLAG);
     let demo_reply = args.iter().any(|arg| arg == DEMO_REPLY_FLAG);
+    let demo_settings = args.iter().any(|arg| arg == DEMO_SETTINGS_FLAG);
     let demo_viewer = args.iter().any(|arg| arg == DEMO_VIEWER_FLAG);
     let demo_media = demo_viewer || args.iter().any(|arg| arg == DEMO_MEDIA_FLAG);
     let demo_send = args.iter().any(|arg| arg == DEMO_SEND_FLAG);
-    let demo_timeline = demo_reply || demo_presence || demo_picker || demo_media || demo_send || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
+    let demo_timeline = demo_reply || demo_settings || demo_presence || demo_picker || demo_media || demo_send || args.iter().any(|arg| arg == DEMO_TIMELINE_FLAG);
     let bench_timeline = args.iter().any(|arg| arg == BENCH_TIMELINE_FLAG);
     let demo = bench_timeline || demo_timeline || args.iter().any(|arg| arg == DEMO_FLAG);
 
@@ -90,6 +94,7 @@ fn main() -> ExitCode {
     }
 
     // Mode démo : ni runtime réseau, ni dossier de données, ni client Matrix.
+    let mut preferences = domain::Settings::default();
     let bridge = if demo {
         None
     } else {
@@ -97,8 +102,9 @@ fn main() -> ExitCode {
             eprintln!("{APP_TITLE} : dossier de données utilisateur introuvable.");
             return ExitCode::FAILURE;
         };
+        preferences = settings::load(&data_dir);
         match tokio::runtime::Runtime::new() {
-            Ok(runtime) => Some(Bridge::new(Arc::new(runtime), data_dir)),
+            Ok(runtime) => Some(Bridge::new(Arc::new(runtime), data_dir, preferences.persist_session)),
             Err(err) => {
                 eprintln!("{APP_TITLE} : impossible de démarrer le runtime réseau : {err}");
                 return ExitCode::FAILURE;
@@ -109,9 +115,10 @@ fn main() -> ExitCode {
     let failed = Arc::new(AtomicBool::new(false));
     let failed_in_app = Arc::clone(&failed);
 
+    let closing = bridge.clone();
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        ui::install_theme(ui::ThemeMode::Dark, &ui::AccentChoice::Solid(ui::theme::Accent::DEFAULT_BASE), cx);
+        ui::settings::apply(preferences, cx);
 
         let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
         let options = WindowOptions {
@@ -135,6 +142,8 @@ fn main() -> ExitCode {
                 cx.new(|cx| {
                     if demo_reply {
                         MainView::demo_reply(window, cx)
+                    } else if demo_settings {
+                        MainView::demo_settings(window, cx)
                     } else if demo_picker {
                         MainView::demo_picker(window, cx)
                     } else if demo_presence {
@@ -161,6 +170,10 @@ fn main() -> ExitCode {
             cx.quit();
         }
     });
+
+    if let Some(Err(err)) = closing.map(|bridge| bridge.close()) {
+        eprintln!("{APP_TITLE} : la session n'a pas pu être effacée : {err}");
+    }
 
     if failed.load(Ordering::SeqCst) {
         ExitCode::FAILURE
