@@ -27,7 +27,9 @@ pub enum MatrixError {
 
 impl From<std::io::Error> for MatrixError {
     fn from(err: std::io::Error) -> Self {
-        Self::Storage(err.kind().to_string())
+        // Le code du système, car le genre seul est parfois muet (« uncategorized error » pour un fichier occupé sous Windows).
+        let code = err.raw_os_error().map(|code| format!(" (code {code})")).unwrap_or_default();
+        Self::Storage(format!("{}{code}", err.kind()))
     }
 }
 

@@ -97,18 +97,23 @@ impl Bridge {
         self.persist_session.store(persist, Ordering::SeqCst);
     }
 
-    /// Fermeture de l'application, **une fois la fenêtre disparue** (bloquant, 3 s au plus hors ligne) : une session à ne pas
+    /// Fermeture de l'application, **une fois la fenêtre disparue** (bloquant, une dizaine de secondes au pire) : une session à ne pas
     /// garder est déconnectée, et ce que le disque en contenait est effacé.
     pub fn close(&self) -> Result<(), String> {
         let persist = self.persist_session.load(Ordering::SeqCst);
         let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(session) = active.filter(|session| session.in_memory || !persist) {
-            self.runtime.block_on(matrix::revoke(&session.client));
-        }
-        if persist {
-            return Ok(());
-        }
-        matrix::purge_local_session(&self.data_dir).map_err(|err| err.to_string())
+        self.runtime.block_on(async {
+            let active = active.filter(|session| session.in_memory || !persist);
+            if let Some(session) = &active {
+                matrix::revoke(&session.client).await;
+            }
+            let erased = match &active {
+                _ if persist => Ok(()),
+                Some(session) => matrix::erase_session(&session.client, &self.data_dir).await,
+                None => matrix::purge_local_session(&self.data_dir).await,
+            };
+            erased.map_err(|err| err.to_string())
+        })
     }
 
     /// Lance `future` sur Tokio ; le receveur peut être attendu depuis l'executor GPUI.

@@ -14,7 +14,7 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 312 tests, 15 ignorés (réseau/homeserver)
+cargo test --locked                        # 314 tests, 15 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
