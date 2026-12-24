@@ -29,6 +29,7 @@ use gpui_kit::*;
 use crate::demo;
 use crate::grouping::{actions_visible_at_rest, avatar_slot, send_enabled, starts_group, status_suffix};
 use crate::modal::ModalState;
+use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
 use crate::theme_gpui::Palette;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
@@ -49,6 +50,9 @@ const PAGINATE_THRESHOLD_ROWS: f32 = 5.0;
 const FILL_ROWS: usize = 20;
 /// Hauteur réservée au bandeau « chargement… / début de la conversation » (constante, voir plus bas).
 const BANNER_HEIGHT: f32 = 24.0;
+/// Hauteur réservée à l'indicateur de frappe, en points puis avec la waifu : constante, qu'on écrive ou non.
+const TYPING_HEIGHT: f32 = 16.0;
+const TYPING_WAIFU_HEIGHT: f32 = 32.0;
 /// Délai avant la confirmation simulée d'un envoi en mode démonstration.
 const DEMO_CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 /// Pastille de réaction : hauteur fixe, glissée sous le corps du message dans les 48 px de la ligne.
@@ -353,6 +357,8 @@ pub struct MainView {
     picker_dismissed: Option<(EventId, std::time::Instant, Point<Pixels>)>,
     /// Émojis récents de la session, le plus récent en tête (rien n'est persisté).
     recent_emojis: Vec<String>,
+    /// Fenêtre « Paramètres » ouverte.
+    settings: Option<Entity<SettingsView>>,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -421,7 +427,19 @@ impl MainView {
             picker_focus: cx.focus_handle(),
             picker_dismissed: None,
             recent_emojis: Vec::new(),
+            settings: None,
         }
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| SettingsView::new(window, cx));
+        cx.subscribe(&view, |this, _, _: &SettingsClosed, cx| {
+            this.settings = None;
+            cx.notify();
+        })
+        .detach();
+        self.settings = Some(view);
+        cx.notify();
     }
 
     /// Écran de démonstration hors ligne : 3 salons factices (espace, salon, DM) et le modal de clé
@@ -519,6 +537,14 @@ impl MainView {
             state.set_disabled(false, cx);
         });
         cx.notify();
+    }
+
+    /// Comme [`MainView::demo_timeline`], fenêtre « Paramètres » ouverte et personnalisation activée (rien n'est enregistré).
+    pub fn demo_settings(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        settings::change(|settings| settings.waifu_enabled = true, cx);
+        view.open_settings(window, cx);
+        view
     }
 
     /// Démonstration centrée sur la timeline : comme [`MainView::demo`], mais le modal est fermé et le
@@ -1403,6 +1429,7 @@ impl MainView {
         let enabled = self.composer_enabled();
         let failure = self.timeline.send_failure().cloned();
         let typing = typing_label(self.timeline.typing());
+        let typing_waifu = settings::current(cx).typing_waifu();
         let editing = self.editing.is_some();
         let deleting = self.pending_delete.is_some();
         let replying = self.replying.as_ref().map(|event_id| self.quote_label(event_id, None));
@@ -1419,9 +1446,16 @@ impl MainView {
             .child(
                 div()
                     .id("typing-indicator")
-                    .h(px(16.0))
+                    .h(px(if typing_waifu.is_some() { TYPING_WAIFU_HEIGHT } else { TYPING_HEIGHT }))
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_xs()
                     .text_color(p.text_secondary)
+                    .children(typing.is_some().then(|| match typing_waifu {
+                        Some(waifu) => waifu_portrait("typing-waifu-image", waifu, TYPING_WAIFU_HEIGHT).into_any_element(),
+                        None => typing_dots(p).into_any_element(),
+                    }))
                     .children(typing.clone())
                     .test_support()
                     .aria_label(SharedString::from(typing.unwrap_or_default())),
@@ -1732,9 +1766,9 @@ impl MainView {
                     .id(SharedString::from(format!("unread-{index}")))
                     .px_2()
                     .rounded_full()
-                    .bg(p.accent)
+                    .bg(p.accent_fill)
                     .text_xs()
-                    .text_color(p.text)
+                    .text_color(p.on_accent)
                     .child(badge_text.clone())
                     .test_support()
                     .aria_label(SharedString::from(format!("{badge_text} non lus")))
@@ -2289,7 +2323,7 @@ impl MainView {
                         .items_center()
                         .justify_center()
                         .text_size(px(META_TEXT_SIZE))
-                        .text_color(p.background)
+                        .text_color(p.avatar_text)
                         .child(event.sender_initials.clone())
                         .test_support()
                         .aria_label(SharedString::from(format!("Initiales de {}", event.sender_name)))
@@ -2599,6 +2633,18 @@ impl MainView {
     }
 }
 
+/// Trois points qui s'éclairent l'un après l'autre.
+fn typing_dots(p: Palette) -> impl IntoElement {
+    div().id("typing-dots-animation").flex().gap(px(2.0)).children((0..3_u8).map(|rank| {
+        let period = Animation::new(std::time::Duration::from_millis(1200)).repeat().with_max_fps(15.0);
+        div().size(px(5.0)).rounded_full().bg(p.text_secondary).with_animation(("typing-dot", usize::from(rank)), period, move |dot, t| {
+            let phase = (t - f32::from(rank) * 0.15).rem_euclid(1.0);
+            dot.opacity(if phase < 0.4 { 1.0 } else { 0.35 })
+        })
+    }))
+    .test_support()
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
@@ -2611,6 +2657,8 @@ impl Render for MainView {
                 }
             });
         }
+        let preferences = settings::current(cx);
+        let waifu = preferences.waifu_enabled.then_some(preferences.waifu);
         let header = div()
             .flex()
             .flex_col()
@@ -2618,8 +2666,19 @@ impl Render for MainView {
             .p_3()
             .border_b_1()
             .border_color(p.border)
-            .child(div().text_color(p.text).child("WaifuChat"))
-            .child(div().text_xs().text_color(p.text_secondary).child(self.user_label.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(waifu.map(|waifu| waifu_portrait("own-waifu", waifu, AVATAR_SIZE)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(div().text_color(p.text).child("WaifuChat"))
+                            .child(div().text_xs().text_color(p.text_secondary).child(self.user_label.clone())),
+                    ),
+            )
             .children((self.keys == KeyStatus::Needed).then(|| {
                 Button::new("recovery-open")
                     .primary()
@@ -2627,7 +2686,12 @@ impl Render for MainView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_recovery(cx)))
             }));
 
-        let footer = div().p_2().border_t_1().border_color(p.border).child(
+        let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(
+            Button::new("settings-open")
+                .label("Paramètres")
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+        )
+        .child(
             Button::new("sign-out")
                 .label("Se déconnecter")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(MainEvent::SignOut))),
@@ -2679,5 +2743,6 @@ impl Render for MainView {
             .child(center)
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
+            .children(self.settings.clone())
     }
 }

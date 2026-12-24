@@ -1,15 +1,14 @@
 //! Racine de l'application : choisit l'écran (reprise, connexion, session ouverte) et câble
 //! les actions utilisateur vers le [`Bridge`].
 
-use domain::{ConnectionState, Session, TimelineUpdate};
+use domain::{ConnectionState, Session, Settings, TimelineUpdate};
 use gpui_kit::*;
 use matrix::{Client, SyncUpdate, TimelineCommand};
-use ui::{LoginEvent, LoginView, MainEvent, MainView};
+use ui::settings::AppSettings;
+use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette};
 
 use crate::bridge::{Bridge, SessionResult, SyncHandle, TimelineHandle};
-
-const BACKGROUND: u32 = 0x0b0b12;
-const TEXT_SECONDARY: u32 = 0x8888a8;
+use crate::settings;
 
 enum Screen {
     /// Reprise de session en cours.
@@ -27,11 +26,14 @@ enum Screen {
 pub struct AppRoot {
     bridge: Bridge,
     screen: Screen,
+    /// Derniers réglages enregistrés (ou refusés par le disque), pour n'écrire que les changements.
+    settings: Settings,
 }
 
 impl AppRoot {
     pub fn new(bridge: Bridge, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let this = Self { bridge, screen: Screen::Restoring };
+        let this = Self { bridge, screen: Screen::Restoring, settings: ui::settings::current(cx) };
+        cx.observe_global::<AppSettings>(Self::settings_changed).detach();
         let receiver = this.bridge.resume();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = receiver.await.unwrap_or_else(|_| Err("tâche interrompue".to_owned()));
@@ -44,6 +46,20 @@ impl AppRoot {
         })
         .detach();
         this
+    }
+
+    /// Enregistre les réglages modifiés par une vue, déjà appliqués à l'écran.
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = ui::settings::current(cx);
+        if settings == self.settings {
+            return;
+        }
+        self.bridge.set_persist_session(settings.persist_session);
+        let saved = settings::save(self.bridge.data_dir(), &settings);
+        self.settings = settings;
+        if let Err(err) = saved {
+            ui::settings::report_save_error(format!("Réglages non enregistrés : {err}."), cx);
+        }
     }
 
     /// Ouvre l'écran principal : démarre la synchronisation de fond et en écoute les instantanés.
@@ -294,14 +310,15 @@ impl AppRoot {
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let base = div().size_full().bg(rgb(BACKGROUND));
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let base = div().size_full().bg(p.background);
         match &self.screen {
             Screen::Restoring => base
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(p.text_secondary)
                 .child("Chargement…")
                 .into_any_element(),
             Screen::SignedOut(login) => base.child(login.clone()).into_any_element(),

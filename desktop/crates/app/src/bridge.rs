@@ -3,8 +3,9 @@
 //! Le thread UI n'attend jamais un appel Matrix.
 
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{LoginRequest, RecoveryKey, RoomId, Session, TimelineUpdate};
 use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
@@ -60,11 +61,59 @@ pub struct Bridge {
     data_dir: PathBuf,
     /// Cache des médias téléchargés, partagé par toutes les timelines (vit côté `matrix`, pas dans l'UI).
     media_cache: Arc<MediaCache>,
+    /// Réglage « garder la session », lu à chaque connexion, au démarrage et à la fermeture.
+    persist_session: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+/// Session ouverte, à fermer avec l'application si elle n'est pas gardée.
+struct ActiveSession {
+    client: Client,
+    in_memory: bool,
+}
+
+fn remember(active: &Mutex<Option<ActiveSession>>, client: &Client, in_memory: bool) {
+    *active.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveSession { client: client.clone(), in_memory });
 }
 
 impl Bridge {
-    pub fn new(runtime: Arc<Runtime>, data_dir: PathBuf) -> Self {
-        Self { runtime, data_dir, media_cache: Arc::new(MediaCache::new()) }
+    pub fn new(runtime: Arc<Runtime>, data_dir: PathBuf, persist_session: bool) -> Self {
+        Self {
+            runtime,
+            data_dir,
+            media_cache: Arc::new(MediaCache::new()),
+            persist_session: Arc::new(AtomicBool::new(persist_session)),
+            active: Arc::default(),
+        }
+    }
+
+    /// Dossier de données de l'application.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// La session en cours n'est pas touchée : le choix vaut pour la prochaine connexion et pour la fermeture.
+    pub fn set_persist_session(&self, persist: bool) {
+        self.persist_session.store(persist, Ordering::SeqCst);
+    }
+
+    /// Fermeture de l'application, **une fois la fenêtre disparue** (bloquant, une dizaine de secondes au pire) : une session à ne pas
+    /// garder est déconnectée, et ce que le disque en contenait est effacé.
+    pub fn close(&self) -> Result<(), String> {
+        let persist = self.persist_session.load(Ordering::SeqCst);
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.runtime.block_on(async {
+            let active = active.filter(|session| session.in_memory || !persist);
+            if let Some(session) = &active {
+                matrix::revoke(&session.client).await;
+            }
+            let erased = match &active {
+                _ if persist => Ok(()),
+                Some(session) => matrix::erase_session(&session.client, &self.data_dir).await,
+                None => matrix::purge_local_session(&self.data_dir).await,
+            };
+            erased.map_err(|err| err.to_string())
+        })
     }
 
     /// Lance `future` sur Tokio ; le receveur peut être attendu depuis l'executor GPUI.
@@ -82,11 +131,18 @@ impl Bridge {
     }
 
     pub fn sign_in(&self, request: LoginRequest) -> oneshot::Receiver<SessionResult> {
-        let data_dir = self.data_dir.clone();
+        let (data_dir, active) = (self.data_dir.clone(), Arc::clone(&self.active));
+        let in_memory = !self.persist_session.load(Ordering::SeqCst);
         self.run(async move {
-            matrix::sign_in(&request.homeserver, &request.username, &request.password, &data_dir)
-                .await
-                .map_err(|e| e.to_string())
+            let LoginRequest { homeserver, username, password } = &request;
+            let opened = if in_memory {
+                matrix::sign_in_volatile(homeserver, username, password).await
+            } else {
+                matrix::sign_in(homeserver, username, password, &data_dir).await
+            };
+            let (client, session) = opened.map_err(|e| e.to_string())?;
+            remember(&active, &client, in_memory);
+            Ok((client, session))
         })
     }
 
@@ -96,13 +152,26 @@ impl Bridge {
         matrix::stored_homeserver(&self.data_dir)
     }
 
+    /// Session gardée, s'il y en a une ; si elle ne doit pas l'être, elle est effacée au lieu d'être rouverte.
     pub fn resume(&self) -> oneshot::Receiver<Result<Option<(Client, Session)>, String>> {
-        let data_dir = self.data_dir.clone();
-        self.run(async move { matrix::resume(&data_dir).await.map_err(|e| e.to_string()) })
+        let (data_dir, active) = (self.data_dir.clone(), Arc::clone(&self.active));
+        let persist = self.persist_session.load(Ordering::SeqCst);
+        self.run(async move {
+            if !persist {
+                // Restes d'une session gardée avant le changement de réglage, ou d'un arrêt brutal.
+                return matrix::forget_session(&data_dir).await.map(|()| None).map_err(|e| e.to_string());
+            }
+            let resumed = matrix::resume(&data_dir).await.map_err(|e| e.to_string())?;
+            if let Some((client, _)) = &resumed {
+                remember(&active, client, false);
+            }
+            Ok(resumed)
+        })
     }
 
     pub fn logout(&self, client: Client) -> oneshot::Receiver<Result<(), String>> {
         let data_dir = self.data_dir.clone();
+        self.active.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.run(async move { matrix::logout(&client, &data_dir).await.map_err(|e| e.to_string()) })
     }
 
@@ -140,5 +209,45 @@ impl Bridge {
             },
         ));
         (rx, TimelineHandle { task, commands })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOMESERVER_FILE: &str = "session/homeserver";
+
+    /// Pont sur un dossier où une session a laissé des fichiers. Aucun serveur n'est contacté : le store ne contient pas de session.
+    fn bridge(name: &str, persist: bool) -> Bridge {
+        let dir = std::env::temp_dir().join(format!("waifu-pont-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("session")).expect("dossier");
+        std::fs::write(dir.join(HOMESERVER_FILE), "http://127.0.0.1:1").expect("fichier");
+        std::fs::write(dir.join("reglages.txt"), "theme=clair").expect("fichier");
+        Bridge::new(Arc::new(Runtime::new().expect("runtime")), dir, persist)
+    }
+
+    #[test]
+    fn a_session_that_must_not_be_kept_is_erased_at_startup_instead_of_restored() {
+        let bridge = bridge("demarrage", false);
+        assert_eq!(bridge.last_homeserver().as_deref(), Some("http://127.0.0.1:1"));
+        assert!(bridge.resume().blocking_recv().expect("réponse").expect("sans erreur").is_none());
+        assert!(!bridge.data_dir().join("session").exists());
+        assert_eq!(bridge.last_homeserver(), None);
+        assert!(bridge.data_dir().join("reglages.txt").exists(), "les réglages restent");
+        let _ = std::fs::remove_dir_all(bridge.data_dir());
+    }
+
+    #[test]
+    fn closing_erases_the_session_only_when_asked_to() {
+        let bridge = bridge("fermeture", true);
+        bridge.close().expect("fermeture");
+        assert!(bridge.data_dir().join(HOMESERVER_FILE).exists(), "session gardée");
+        bridge.set_persist_session(false);
+        assert!(bridge.data_dir().join(HOMESERVER_FILE).exists(), "changer le réglage ne touche pas à la session en cours");
+        bridge.close().expect("fermeture");
+        assert!(!bridge.data_dir().join("session").exists());
+        let _ = std::fs::remove_dir_all(bridge.data_dir());
     }
 }

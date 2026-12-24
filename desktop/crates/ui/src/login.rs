@@ -6,9 +6,11 @@
 use domain::{validate_login, LoginRequest};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::Disableable;
 use gpui_kit::*;
 
+use crate::settings;
 use crate::theme_gpui::Palette;
 
 /// Homeserver pré-rempli sur un écran neuf : **aucun**. Un domaine public codé en dur ferait partir identifiant
@@ -131,6 +133,13 @@ impl Render for LoginView {
                     .child(Input::new(&self.username).id("login-username").bg(p.field))
                     .child(label("Mot de passe"))
                     .child(Input::new(&self.password).id("login-password").bg(p.field))
+                    .child(
+                        Switch::new("login-remember")
+                            .label("Se souvenir de moi")
+                            .checked(settings::current(cx).persist_session)
+                            .disabled(self.busy)
+                            .on_click(|remember, _, cx| settings::change(|settings| settings.persist_session = *remember, cx)),
+                    )
                     .children(self.error.clone().map(|message| {
                         div().text_sm().text_color(p.error).child(message)
                     }))

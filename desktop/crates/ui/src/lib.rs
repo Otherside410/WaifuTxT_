@@ -5,6 +5,7 @@ pub mod grouping;
 pub mod login;
 pub mod main_view;
 pub mod modal;
+pub mod settings;
 pub mod theme;
 pub mod theme_gpui;
 pub mod timeline_proto;

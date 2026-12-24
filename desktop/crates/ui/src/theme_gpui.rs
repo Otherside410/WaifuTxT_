@@ -1,10 +1,10 @@
 //! Frontière GPUI des tokens : `WaifuTheme` devient un global, `Palette` en donne les couleurs aux vues en `Hsla`,
 //! et `install` copie les mêmes tokens dans `gpui_component::Theme` pour que `Input`, `Textarea` et `Button` les lisent.
 
-use gpui_kit::component::{Theme, ThemeMode as KitMode};
+use gpui_kit::component::{Theme, ThemeMode as KitMode, ThemeToken};
 use gpui_kit::*;
 
-use crate::theme::{Accent, AccentChoice, Rgba, ThemeMode, WaifuTheme};
+use crate::theme::{AccentChoice, Rgba, Surfaces, ThemeMode, WaifuTheme};
 
 impl Global for WaifuTheme {}
 
@@ -12,6 +12,19 @@ impl Rgba {
     /// Couleur GPUI équivalente (alpha conservé).
     pub fn hsla(self) -> Hsla {
         gpui_kit::rgba(u32::from_be_bytes([self.0, self.1, self.2, self.3])).into()
+    }
+}
+
+/// Remplissage d'un accent : uni, ou dégradé de sa première à sa dernière couleur (GPUI n'en accepte que deux).
+pub fn accent_background(accent: &AccentChoice) -> Background {
+    match accent {
+        AccentChoice::Solid(base) => base.hsla().into(),
+        AccentChoice::Gradient { angle_deg, stops, base, .. } => match (stops.first(), stops.last()) {
+            (Some(from), Some(to)) => {
+                linear_gradient(*angle_deg, linear_color_stop(from.1.hsla(), from.0), linear_color_stop(to.1.hsla(), to.0))
+            }
+            _ => base.hsla().into(),
+        },
     }
 }
 
@@ -26,6 +39,9 @@ pub struct Palette {
     pub text: Hsla,
     pub text_secondary: Hsla,
     pub accent: Hsla,
+    /// Remplissage à la couleur d'accent (dégradé compris), et texte posé dessus.
+    pub accent_fill: Background,
+    pub on_accent: Hsla,
     pub error: Hsla,
     pub link: Hsla,
     pub mention: Hsla,
@@ -39,6 +55,8 @@ pub struct Palette {
     pub presence_offline: Hsla,
     /// Couleurs des disques d'initiales (repli sans photo), toutes tirées du thème ; choisies par `grouping::avatar_slot`.
     pub avatar_fallbacks: [Hsla; 6],
+    /// Initiales posées sur ces disques : toujours foncées, les disques sont clairs dans tous les thèmes.
+    pub avatar_text: Hsla,
 }
 
 impl Palette {
@@ -46,7 +64,7 @@ impl Palette {
     pub fn of(cx: &App) -> Self {
         match cx.try_global::<WaifuTheme>() {
             Some(theme) => Self::from_theme(theme),
-            None => Self::from_theme(&WaifuTheme::new(ThemeMode::Dark, &AccentChoice::Solid(Accent::DEFAULT_BASE))),
+            None => Self::from_theme(&WaifuTheme::new(ThemeMode::Dark, &AccentChoice::default())),
         }
     }
 
@@ -61,7 +79,9 @@ impl Palette {
             text: s.text_primary.hsla(),
             text_secondary: s.text_secondary.hsla(),
             accent: t.accent.base.hsla(),
-            error: t.status.danger.hsla(),
+            accent_fill: accent_background(&t.accent_choice),
+            on_accent: t.accent_choice.on_accent().hsla(),
+            error: t.error_text().hsla(),
             link: t.accent.link.hsla(),
             mention: t.accent.mention.hsla(),
             mention_bg: t.accent.mention_bg.hsla(),
@@ -74,6 +94,7 @@ impl Palette {
                 t.status.danger.hsla(),
                 t.accent.link.hsla(),
             ],
+            avatar_text: Surfaces::of(ThemeMode::Dark).bg_primary.hsla(),
             presence_online: t.status.success.hsla(),
             presence_away: t.status.warning.hsla(),
             presence_offline: s.text_secondary.hsla(),
@@ -89,12 +110,23 @@ fn kit_mode(mode: ThemeMode) -> KitMode {
     }
 }
 
-/// À appeler **une fois** avant l'ouverture de fenêtre : pose le global `WaifuTheme`, passe le kit en sombre
-/// puis copie les tokens dans ses couleurs (correspondance de `UI-MAPPING.md` §3.3).
+/// Pose le global `WaifuTheme`, passe le kit dans le même mode
+/// puis copie les tokens dans ses couleurs (correspondance de `UI-MAPPING.md` §3.3). Peut être rappelée à tout moment :
+/// les fenêtres ouvertes sont redessinées.
 pub fn install(mode: ThemeMode, accent: &AccentChoice, cx: &mut App) {
     let waifu = WaifuTheme::new(mode, accent);
     Theme::change(kit_mode(mode), None, cx);
-    Theme::update(cx, |theme| apply(&waifu, &mut theme.colors));
+    Theme::update(cx, |theme| {
+        apply(&waifu, &mut theme.colors);
+        if let AccentChoice::Gradient { .. } = accent {
+            let fill = accent_background(accent);
+            let (base, hover) = (theme.colors.primary, theme.colors.primary_hover);
+            theme.tokens.primary = ThemeToken::new(base, fill);
+            theme.tokens.button_primary = ThemeToken::new(base, fill);
+            theme.tokens.button_primary_active = ThemeToken::new(base, fill);
+            theme.tokens.button_primary_hover = ThemeToken::new(hover, fill.opacity(0.9));
+        }
+    });
     cx.set_global(waifu);
 }
 
@@ -125,7 +157,8 @@ pub fn apply(w: &WaifuTheme, c: &mut gpui_kit::component::ThemeColor) {
     c.primary = base;
     c.primary_hover = accent_hover;
     c.primary_active = base;
-    c.primary_foreground = gpui_kit::white();
+    let on_accent = w.accent_choice.on_accent().hsla();
+    c.primary_foreground = on_accent;
     c.ring = base;
     c.caret = base;
     c.link = w.accent.link.hsla();
@@ -154,7 +187,7 @@ pub fn apply(w: &WaifuTheme, c: &mut gpui_kit::component::ThemeColor) {
     c.button_primary = base;
     c.button_primary_hover = accent_hover;
     c.button_primary_active = base;
-    c.button_primary_foreground = white;
+    c.button_primary_foreground = on_accent;
     c.button_secondary = bg3;
     c.button_secondary_hover = hover;
     c.button_secondary_active = active;

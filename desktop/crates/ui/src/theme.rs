@@ -3,6 +3,8 @@
 //! barre de titre l. 42-45, police l. 71, sélection l. 75-78, animations l. 91-199 et 259-293) et de `src/lib/accent.ts`
 //! (`lightenHex` l. 19-26, `setAccentCssVars` l. 28-38, `applyAccentColor` l. 78-91, `loadAndApplyAccentColor` l. 128-133).
 
+pub use domain::{ThemeMode, WaifuId};
+
 /// Couleur sRGB 8 bits par canal + alpha 8 bits. Écrite en `0xRRGGBB` (opaque) ou `0xRRGGBBAA` (comme le CSS à 8 chiffres).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
@@ -25,6 +27,23 @@ impl Rgba {
         let mix = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * amount).round().min(255.0) as u8;
         Self(mix(self.0), mix(self.1), mix(self.2), self.3)
     }
+    /// `#rrggbb`, seule forme écrite dans un accent.
+    pub fn parse(css: &str) -> Option<Self> {
+        let digits = css.strip_prefix('#').filter(|digits| digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        u32::from_str_radix(digits, 16).ok().map(Self::hex)
+    }
+    /// Rapport de contraste WCAG 2 entre deux couleurs opaques (1 à 21).
+    pub fn contrast(self, other: Self) -> f32 {
+        let luminance = |c: Self| {
+            let linear = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(c.0) + 0.7152 * linear(c.1) + 0.0722 * linear(c.2)
+        };
+        let (a, b) = (luminance(self), luminance(other));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
     /// `#rrggbb` ou `#rrggbbaa`, en minuscules (comparaison avec le CSS).
     pub fn css(self) -> String {
         if self.3 == 0xff {
@@ -33,14 +52,6 @@ impl Rgba {
             format!("#{:02x}{:02x}{:02x}{:02x}", self.0, self.1, self.2, self.3)
         }
     }
-}
-
-/// Mode de thème : `:root` (sombre par défaut), `[data-theme="light"]` (l. 204), `[data-theme="oled"]` (l. 223).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ThemeMode {
-    Dark,
-    Light,
-    Oled,
 }
 
 /// Surface, texte, bordures, défilement : ce qui change d'un mode à l'autre (variables `--color-*` : fonds l. 4-8, texte l. 19-21, bordures l. 28-29, défilement l. 31-32).
@@ -136,7 +147,45 @@ pub enum AccentChoice {
     Gradient { css: String, angle_deg: f32, stops: Vec<(f32, Rgba)>, base: Rgba },
 }
 
+impl Default for AccentChoice {
+    fn default() -> Self {
+        Self::Solid(Accent::DEFAULT_BASE)
+    }
+}
+
+/// Texte posé sur l'accent : blanc comme sur le web, sauf sur un accent trop clair pour lui.
+const ON_ACCENT_DARK: Rgba = Rgba::hex(0x0b0b14);
+const ON_ACCENT_MIN_CONTRAST: f32 = 3.0;
+
 impl AccentChoice {
+    /// `#rrggbb`, ou `linear-gradient(135deg, #rrggbb 0%, #rrggbb 100%)` (au moins deux couleurs).
+    pub fn parse(css: &str) -> Option<Self> {
+        if let Some(color) = Rgba::parse(css) {
+            return Some(Self::Solid(color));
+        }
+        let mut parts = css.strip_prefix("linear-gradient(")?.strip_suffix(')')?.split(',').map(str::trim);
+        let angle_deg = parts.next()?.strip_suffix("deg")?.parse::<f32>().ok().filter(|angle| angle.is_finite())?;
+        let stops = parts
+            .map(|stop| {
+                let (color, position) = stop.split_once(' ')?;
+                let percent = position.trim().strip_suffix('%')?.parse::<f32>().ok().filter(|p| (0.0..=100.0).contains(p))?;
+                Some((percent / 100.0, Rgba::parse(color)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let base = stops.first()?.1;
+        (stops.len() >= 2).then(|| Self::Gradient { css: css.to_owned(), angle_deg, stops, base })
+    }
+
+    /// Couleur du texte posé sur cet accent, lisible sur chacune de ses couleurs.
+    pub fn on_accent(&self) -> Rgba {
+        let white = Rgba::hex(0xffffff);
+        let worst = |text: Rgba| match self {
+            Self::Solid(base) => text.contrast(*base),
+            Self::Gradient { stops, .. } => stops.iter().map(|(_, color)| text.contrast(*color)).fold(f32::INFINITY, f32::min),
+        };
+        if worst(white) >= ON_ACCENT_MIN_CONTRAST || worst(white) >= worst(ON_ACCENT_DARK) { white } else { ON_ACCENT_DARK }
+    }
+
     /// Famille d'accent à appliquer. Le rose par défaut en couleur unie garde les littéraux du CSS ([`Accent::DEFAULT`]) ;
     /// tout autre choix, y compris un dégradé (qui ne contribue que par sa première couleur), est dérivé.
     pub fn family(&self) -> Accent {
@@ -146,6 +195,28 @@ impl AccentChoice {
         }
     }
 }
+
+/// Accents proposés (`AccentColorPicker.tsx`, `PRESET_COLORS` et `PRESET_GRADIENTS`).
+pub const ACCENT_COLORS: [(&str, &str); 8] = [
+    ("Rose (défaut)", domain::DEFAULT_ACCENT),
+    ("Violet", "#a259ff"),
+    ("Indigo", "#6366f1"),
+    ("Bleu", "#4dabf7"),
+    ("Cyan", "#22d3ee"),
+    ("Vert", "#3ddc84"),
+    ("Orange", "#ff6b35"),
+    ("Rouge", "#ff4458"),
+];
+pub const ACCENT_GRADIENTS: [(&str, &str); 8] = [
+    ("Sakura", "linear-gradient(135deg, #ff2d78 0%, #ff6b9d 100%)"),
+    ("Neon Dream", "linear-gradient(135deg, #ff2d78 0%, #a259ff 100%)"),
+    ("Aurora", "linear-gradient(135deg, #a259ff 0%, #4dabf7 100%)"),
+    ("Sunset", "linear-gradient(135deg, #ff6b35 0%, #ff2d78 100%)"),
+    ("Ocean", "linear-gradient(135deg, #4dabf7 0%, #22d3ee 100%)"),
+    ("Forest", "linear-gradient(135deg, #3ddc84 0%, #4dabf7 100%)"),
+    ("Fire", "linear-gradient(135deg, #ffb347 0%, #ff4458 100%)"),
+    ("Candy", "linear-gradient(135deg, #ff6b9d 0%, #ffb347 100%)"),
+];
 
 /// Rayons (px) : échelle Tailwind v4 utilisée par les composants (`rounded-md` 108×, `-full` 73×, `-lg` 68×, `-xl` 21×,
 /// `-2xl` 3× ; comptage `grep -rhoE` sur `src/components`).
@@ -241,6 +312,8 @@ pub struct WaifuTheme {
     pub surfaces: Surfaces,
     pub status: Status,
     pub accent: Accent,
+    /// Accent tel que choisi : c'est lui qui remplit boutons et pastilles (dégradé compris).
+    pub accent_choice: AccentChoice,
     pub radii: Radii,
     pub spacing: Spacing,
     pub typography: Typography,
@@ -257,11 +330,20 @@ impl WaifuTheme {
             surfaces: Surfaces::of(mode),
             status: Status::STANDARD,
             accent: accent.family(),
+            accent_choice: accent.clone(),
             radii: Radii::TAILWIND,
             spacing: Spacing { unit: 4.0 },
             typography: Typography::standard(),
             shadows: Shadows::tailwind(),
             motion: Motion::STANDARD,
+        }
+    }
+
+    /// Texte d'erreur. En clair, le rouge du web (`#ff4458`) n'a que 3,3 de contraste sur blanc : version assombrie.
+    pub fn error_text(&self) -> Rgba {
+        match self.mode {
+            ThemeMode::Light => Rgba::hex(0xc4162a),
+            ThemeMode::Dark | ThemeMode::Oled => self.status.danger,
         }
     }
 
@@ -377,25 +459,16 @@ impl Motion {
     };
 }
 
-/// Illustration « waifu » optionnelle (`src/lib/waifu.ts:1-29`) : deux options, `miku` par défaut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WaifuId {
-    Miku,
-    Airi,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaifuOption {
     pub id: WaifuId,
     pub name: &'static str,
-    /// Chemin de l'image dans `src/assets/waifu/` (à copier dans les assets de l'app native).
-    pub image: &'static str,
     pub tagline: &'static str,
 }
 
 pub const WAIFU_OPTIONS: [WaifuOption; 2] = [
-    WaifuOption { id: WaifuId::Miku, name: "Miku", image: "miku_waifu.png", tagline: "Cyber idol" },
-    WaifuOption { id: WaifuId::Airi, name: "Airi", image: "violet_hair_waifu.png", tagline: "E-girl neon" },
+    WaifuOption { id: WaifuId::Miku, name: "Miku", tagline: "Cyber idol" },
+    WaifuOption { id: WaifuId::Airi, name: "Airi", tagline: "E-girl neon" },
 ];
 
 /// `getWaifuById` (`waifu.ts:25-27`) : repli sur la première option.
@@ -459,6 +532,59 @@ mod tests {
         assert_eq!(choice.family(), Accent::from_base(Accent::DEFAULT_BASE), "dégradé : toujours dérivé, jamais les littéraux");
         let other = AccentChoice::Solid(Rgba::hex(0x3ddc84)).family();
         assert_eq!(other.hover.css(), Rgba::hex(0x3ddc84).lighten(0.18).css());
+    }
+
+    #[test]
+    fn accents_are_read_as_the_web_writes_them_and_garbage_is_refused() {
+        for (label, css) in ACCENT_COLORS {
+            assert_eq!(AccentChoice::parse(css).map(|a| a.family().base.css()).as_deref(), Some(css), "{label}");
+        }
+        for (label, css) in ACCENT_GRADIENTS {
+            let Some(AccentChoice::Gradient { angle_deg, stops, base, .. }) = AccentChoice::parse(css) else { panic!("{label}") };
+            assert_eq!((angle_deg, stops.len(), stops[0].1), (135.0, 2, base));
+            assert!(css.contains(&base.css()));
+        }
+        for refused in [
+            "", "rose", "#ff2d7", "#ff2d78ff", "#ggggggg", "#é1234", "linear-gradient(135deg)", "linear-gradient(135deg, #ff2d78 0%)",
+            "linear-gradient(NaNdeg, #ff2d78 0%, #ff2d78 100%)", "linear-gradient(135deg, #ff2d78 0%, #ff2d78 900%)",
+        ] {
+            assert_eq!(AccentChoice::parse(refused), None, "{refused}");
+        }
+    }
+
+    /// Seuils WCAG 2 AA : 4,5 pour le texte courant, 3 sur les fonds passagers (survol, sélection).
+    #[test]
+    fn text_stays_readable_in_every_theme() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Oled] {
+            let theme = WaifuTheme::new(mode, &AccentChoice::default());
+            let s = theme.surfaces;
+            for (name, text) in [("texte", s.text_primary), ("texte secondaire", s.text_secondary), ("erreur", theme.error_text())] {
+                for background in [s.bg_primary, s.bg_secondary] {
+                    let contrast = text.contrast(background);
+                    assert!(contrast >= 4.5, "{mode:?}, {name} sur {} : {contrast:.2}", background.css());
+                }
+                for background in [s.bg_tertiary, s.bg_hover, s.bg_active] {
+                    let contrast = text.contrast(background);
+                    assert!(contrast >= 3.0, "{mode:?}, {name} sur {} : {contrast:.2}", background.css());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_on_the_accent_stays_readable_for_every_preset() {
+        assert_eq!(AccentChoice::default().on_accent().css(), "#ffffff", "rose par défaut : blanc, comme sur le web");
+        for (label, css) in ACCENT_COLORS.iter().chain(&ACCENT_GRADIENTS) {
+            let accent = AccentChoice::parse(css).expect("accent proposé");
+            let colors = match &accent {
+                AccentChoice::Solid(color) => vec![*color],
+                AccentChoice::Gradient { stops, .. } => stops.iter().map(|(_, color)| *color).collect(),
+            };
+            for color in colors {
+                let contrast = accent.on_accent().contrast(color);
+                assert!(contrast >= 3.0, "{label} : {contrast:.2}");
+            }
+        }
     }
 
     #[test]
