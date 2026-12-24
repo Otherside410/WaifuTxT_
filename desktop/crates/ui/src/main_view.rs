@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use domain::{
     auto_capital, avatar_key, emoji_query, replace_shortcodes, same_emoji, search_emojis, Badge, Emoji, localpart, mention_insertion, mention_query,
-    mention_suggestions, quote_preview, rich_text, MemberVm, Presence, ReplyVm, ThreadBadge, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
+    mention_suggestions, quote_preview, rich_text, MemberVm, PinCommand, Presence, ReplyVm, ThreadBadge, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId,
     VerificationCommand, ProfileCommand, ProfileSection, ProfileUpdate, DesktopSettings, MAX_EMOJI_SUGGESTIONS,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
@@ -50,6 +50,10 @@ mod security;
 use desktop::matches_filter;
 use members::MembersPanel;
 use security::SecurityPanel;
+
+mod pins;
+
+use pins::PinsPanel;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 /// Hauteur **constante** d'une ligne de message : prérequis de la virtualisation (`uniform_list`).
@@ -106,6 +110,8 @@ struct RowHead<'a> {
     members: &'a [MemberVm],
     /// Fil dont ce message est l'origine.
     thread: Option<ThreadBadge>,
+    /// Épingler ou désépingler, si j'en ai le droit.
+    pin: Option<PinCommand>,
 }
 
 /// Autocomplétion `@` ouverte : membres proposés et ligne active.
@@ -220,6 +226,8 @@ pub enum MainEvent {
     WatchThreads(Option<RoomId>),
     MoreThreads,
     RefreshThreads,
+    /// Épingles du salon sélectionné. Suite par [`MainView::apply_pins`].
+    Pins(PinCommand),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -463,6 +471,7 @@ pub struct MainView {
     desktop_error: Option<String>,
     _shortcuts: Subscription,
     threads: ThreadsColumn,
+    pins: PinsPanel,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -563,6 +572,7 @@ impl MainView {
             desktop_error: None,
             _shortcuts: Self::listen_to_shortcuts(window, cx),
             threads: ThreadsColumn::default(),
+            pins: PinsPanel::default(),
         }
     }
 
@@ -913,6 +923,7 @@ impl MainView {
             cx.emit(MainEvent::SelectRoom(id));
         }
         self.watch_members(cx);
+        self.restart_pins(cx);
         self.sync_composer(cx);
         cx.notify();
     }
@@ -936,6 +947,7 @@ impl MainView {
         } else {
             cx.emit(MainEvent::SelectRoom(id));
         }
+        self.restart_pins(cx);
         self.sync_composer(cx);
         cx.notify();
     }
@@ -974,12 +986,16 @@ impl MainView {
             _ => None,
         };
         let members_changed = matches!(update, TimelineUpdate::Members { .. });
+        let failed = matches!(update, TimelineUpdate::Failed { .. });
         let applied = self.timeline.apply(update);
         if applied.ignored {
             return;
         }
         if members_changed {
             self.refresh_mentions(cx);
+        }
+        if failed {
+            self.stop_jump("Le message n'a pas pu être retrouvé : la conversation ne se charge plus.");
         }
         if let Some(key) = media_key {
             self.ingest_image(&key);
@@ -1024,6 +1040,7 @@ impl MainView {
         if self.timeline.needs_read_receipt(at_bottom) {
             self.mark_read(cx);
         }
+        self.continue_jump(cx);
         cx.notify();
     }
 
@@ -2394,7 +2411,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = Palette::of(cx);
-        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members, thread } = head;
+        let RowHead { starts_group, avatar, presence, reactions, picker, reply, members, thread, pin } = head;
         // Réactions et pastille de fil partagent la même rangée.
         let has_chips = !reactions.is_empty() || thread.is_some();
         let undecryptable = event.state == EventState::Indechiffrable;
@@ -2482,6 +2499,7 @@ impl MainView {
                         .xsmall()
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
                 }))
+                .children(pin.map(|command| Self::pin_button(index, command, cx)))
                 // Un média n'a pas de texte à modifier : seule la suppression est proposée.
                 .children((own && event.media.is_none()).then(|| {
                     Button::new(SharedString::from(format!("edit-{index}")))
@@ -2797,6 +2815,7 @@ impl MainView {
             .children(self.open_room_buttons(&room, cx))
             .child(self.members_button(cx))
             .child(self.threads_button(cx))
+            .child(self.pins_button(cx))
             .test_support()
             .aria_label(SharedString::from(title));
 
@@ -2875,7 +2894,7 @@ impl MainView {
                                 let picker = event.event_id.clone().and_then(|id| this.picker_for(&PickerTarget::Reaction(id)));
                                 let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
                                 let members = this.timeline.members();
-                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread };
+                                let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread, pin: this.pin_command(event) };
                                 Self::event_row(index, event, read, media, selected, head, cx)
                             })
                             .collect::<Vec<_>>()
@@ -3140,6 +3159,7 @@ impl Render for MainView {
             .children(self.members_panel(cx))
             .children(self.member_card(cx))
             .children(self.threads_column(cx))
+            .children(self.pins_panel(cx))
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
             .children(self.settings.clone())

@@ -7,7 +7,7 @@ use matrix::{Client, SyncUpdate, ThreadsCommand, TimelineCommand};
 use ui::settings::AppSettings;
 use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette, ThreadCommand};
 
-use crate::bridge::{Bridge, MembersHandle, SessionResult, SyncHandle, ThreadsHandle, TimelineHandle, VerificationHandle};
+use crate::bridge::{Bridge, MembersHandle, PinsHandle, SessionResult, SyncHandle, ThreadsHandle, TimelineHandle, VerificationHandle};
 use crate::{autostart, settings};
 
 enum Screen {
@@ -27,6 +27,8 @@ enum Screen {
         thread: Option<TimelineHandle>,
         /// Liste des fils du salon, tant qu'elle est affichée.
         threads: Option<ThreadsHandle>,
+        /// Épingles du même salon.
+        pins: Option<PinsHandle>,
     },
 }
 
@@ -305,6 +307,11 @@ impl AppRoot {
             MainEvent::WatchThreads(room) => this.watch_threads(main, room.clone(), window, cx),
             MainEvent::MoreThreads => this.threads_command(ThreadsCommand::LoadMore),
             MainEvent::RefreshThreads => this.threads_command(ThreadsCommand::Refresh),
+            MainEvent::Pins(command) => {
+                if let Screen::SignedIn { pins: Some(pins), .. } = &this.screen {
+                    pins.command(command.clone());
+                }
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
@@ -361,7 +368,7 @@ impl AppRoot {
         })
         .detach();
 
-        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None, thread: None, threads: None };
+        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None, thread: None, threads: None, pins: None };
         cx.notify();
     }
 
@@ -400,9 +407,20 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Screen::SignedIn { client, timeline, .. } = &mut self.screen else {
+        let Screen::SignedIn { client, timeline, pins, .. } = &mut self.screen else {
             return;
         };
+        let (mut pins_updates, handle) = self.bridge.watch_pins(client.clone(), room.clone());
+        *pins = Some(handle);
+        let weak_main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Some(update) = pins_updates.recv().await {
+                if weak_main.update(cx, |main, cx| main.apply_pins(update, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let (mut updates, handle) = self.bridge.open_timeline(client.clone(), room);
         *timeline = Some(handle);
         let weak_main = main.downgrade();

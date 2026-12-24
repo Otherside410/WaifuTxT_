@@ -11,6 +11,7 @@ mod keys;
 mod markup;
 mod media;
 mod members;
+mod pins;
 mod profile;
 mod recovery;
 mod room;
@@ -48,6 +49,7 @@ pub use media::{
 pub use members::{
     member_name, member_rows, mention_text, MemberCardVm, MemberRole, MemberRow, MembersStatus, MembersUpdate, RoomMemberVm,
 };
+pub use pins::{edit_pins, pin_action, pins_label, PinCommand, PinnedContent, PinnedVm, PinsUpdate};
 pub use profile::{
     check_profile_image, validate_name, validate_profile_text, AccountPassword, AvatarDraft, Crop, DeviceVm, ImageBytes, ProfileCommand,
     ProfileSection, ProfileUpdate, ProfileVm, MAX_AVATAR_BYTES, MAX_BANNER_BYTES, MAX_BIO_CHARS, MAX_DEVICE_NAME_CHARS,

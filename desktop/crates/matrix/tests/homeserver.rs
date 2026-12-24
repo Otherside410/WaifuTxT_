@@ -1419,3 +1419,57 @@ async fn an_encrypted_thread_started_elsewhere_is_read_and_answered() {
     alice_sync.stop().await;
     bob_sync.stop().await;
 }
+
+/// GH67 — une épingle posée par un autre client (l'état `m.room.pinned_events` entier, comme le web) est lue dans le panneau, message
+/// déchiffré ; la retirer d'ici vide la liste chez l'autre.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn a_pin_made_elsewhere_is_read_and_removed_for_everyone() {
+    use domain::{PinCommand, PinnedContent, PinsUpdate};
+    let (alice_account, bob_account) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let (alice, bob) = (sign_in(&alice_account, dirs.0.path()).await, sign_in(&bob_account, dirs.1.path()).await);
+    let room = encrypted_room(&alice, &bob).await;
+    let (mut alice_sync, mut bob_sync) = (Sync::start(&alice), Sync::start(&bob));
+    // Les clés du nouvel appareil d'alice partent avec sa première synchronisation : avant, bob chiffrerait sans elle.
+    alice_sync.first_server_snapshot().await;
+    bob_sync.first_server_snapshot().await;
+    let text = unique("epingle");
+    let bob_room = bob.get_room(&room).expect("salon");
+    let sent = bob_room.send_raw("m.room.message", serde_json::json!({ "msgtype": "m.text", "body": text }));
+    let id = sent.await.expect("message").response.event_id.to_string();
+
+    let (commands, command_rx) = unbounded_channel();
+    let (tx, mut updates) = unbounded_channel();
+    let publish = move |update| {
+        let _ = tx.send(update);
+    };
+    let task = tokio::spawn(matrix::run_pins(alice.clone(), RoomId::from(room.as_str()), command_rx, Arc::new(MediaCache::new()), publish));
+    commands.send(PinCommand::Open).expect("commande");
+    let sdk_room = alice.get_room(&room).expect("salon");
+    sdk_room.send_state_event_raw("m.room.pinned_events", "", serde_json::json!({ "pinned": [id] })).await.expect("épingle");
+    let read = async {
+        while let Some(update) = updates.recv().await {
+            let PinsUpdate::Messages { messages, .. } = update else { continue };
+            if messages.iter().any(|line| matches!(&line.content, PinnedContent::Message(event) if event.body == text)) {
+                return;
+            }
+        }
+        panic!("suivi interrompu");
+    };
+    tokio::time::timeout(Duration::from_secs(60), read).await.expect("message épinglé déchiffré");
+    commands.send(PinCommand::Unpin(id.as_str().into())).expect("commande");
+    let mut left = None;
+    for _ in 0..120 {
+        left = bob_room.load_pinned_events().await.expect("état");
+        if left.as_ref().is_some_and(Vec::is_empty) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(left, Some(Vec::new()), "plus aucune épingle pour bob");
+    drop(commands);
+    task.await.expect("suivi des épingles");
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}
