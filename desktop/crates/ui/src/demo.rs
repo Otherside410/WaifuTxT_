@@ -2,7 +2,7 @@
 
 use domain::{
     EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
-    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER,
+    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm,
 };
 
 /// Taille d'une page de la timeline de démonstration.
@@ -25,6 +25,26 @@ pub fn demo_rooms() -> Vec<RoomVm> {
         room(ROOM_ID, "général", RoomKind::Room, 3),
         room(DM_ID, "Alice Demo", RoomKind::Dm, 1),
     ]
+}
+
+/// Salons rangés, pour la démonstration de la gestion : « général » et un sous-espace dans l'espace, deux invitations.
+pub fn demo_organized_rooms() -> Vec<RoomVm> {
+    let mut rooms = demo_rooms();
+    let extra = [
+        ("!demo-sub:demo", "Projets", RoomKind::Space, 0),
+        ("!demo-design:demo", "design", RoomKind::Room, 12),
+        ("!demo-alone:demo", "Voisins", RoomKind::Room, 0),
+        ("!demo-invite:demo", "annonces", RoomKind::Room, 0),
+        ("!demo-invite-dm:demo", "Bob Demo", RoomKind::Dm, 0),
+    ];
+    rooms.extend(extra.map(|(id, name, kind, unread)| RoomVm::new(RoomId::from(id), name, kind, unread)));
+    rooms[0].children = ["!demo-sub:demo", ROOM_ID, "!demo-invite:demo"].map(RoomId::from).into();
+    rooms[3].children = vec![RoomId::from("!demo-design:demo")];
+    (rooms[0].can_rename, rooms[0].can_add_rooms, rooms[1].can_rename) = (true, true, true);
+    for room in &mut rooms[6..] {
+        room.invite = Some(InviteVm { inviter: Some("Bob Demo".to_owned()) });
+    }
+    rooms
 }
 
 /// `mxc://` de la photo de démonstration d'Alice ; ses octets sont fournis par [`demo_avatar_payload`], jamais téléchargés.

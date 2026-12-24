@@ -32,7 +32,10 @@ pub use media::{
     MAX_UPLOAD_BYTES, MEDIA_UNAVAILABLE, THUMBNAIL_SIDE, TOO_LARGE_PREFIX,
 };
 pub use recovery::{validate_recovery_key, KeyStatus, RecoveryKey};
-pub use room::{initials, sort_rooms, RoomKind, RoomVm};
+pub use room::{
+    initials, sections, sort_rooms, space_badge, top_spaces, unread_rooms, validate_contact, validate_room_name, Badge, InviteVm,
+    RoomCommand, RoomKind, RoomOutcome, RoomVm, Section, SectionTitle,
+};
 pub use session::{validate_login, LoginField, LoginRequest, Session, ValidationError};
 pub use settings::{Settings, ThemeMode, TypingStyle, WaifuId, DEFAULT_ACCENT};
 pub use text::{
