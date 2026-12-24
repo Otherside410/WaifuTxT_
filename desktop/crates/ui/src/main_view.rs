@@ -555,7 +555,7 @@ impl MainView {
             emoji_picker: None,
             picker_dismissed: None,
             emoji_popup: None,
-            recent_emojis: Vec::new(),
+            recent_emojis: crate::settings::current(cx).recent_emojis,
             settings: None,
             selected_space: None,
             dialog: None,
@@ -1421,6 +1421,15 @@ impl MainView {
         cx.notify();
     }
 
+    /// Place `emoji` en tête des récents, ici et dans les réglages ; l'enregistrement revient à l'observateur de l'application.
+    fn remember_emoji(&mut self, emoji: &str, cx: &mut Context<Self>) {
+        remember_recent_emoji(&mut self.recent_emojis, emoji);
+        if !self.demo {
+            let recent = self.recent_emojis.clone();
+            crate::settings::change(|settings| settings.recent_emojis = recent, cx);
+        }
+    }
+
     fn open_picker(&mut self, target: PickerTarget, window: &mut Window, cx: &mut Context<Self>) {
         let (this, for_target) = (cx.weak_entity(), target.clone());
         let on_event = move |event: EmojiPickerEvent, window: &mut Window, cx: &mut App| {
@@ -1439,7 +1448,7 @@ impl MainView {
         match (event, open.target) {
             (EmojiPickerEvent::Picked(emoji), PickerTarget::Reaction(event_id)) => self.react(event_id, emoji, cx),
             (EmojiPickerEvent::Picked(emoji), PickerTarget::Composer) => {
-                remember_recent_emoji(&mut self.recent_emojis, &emoji);
+                self.remember_emoji(&emoji, cx);
                 self.insert_in_composer(None, emoji, window, cx);
             }
             (EmojiPickerEvent::Dismissed(Some(position)), target) => {
@@ -1500,7 +1509,7 @@ impl MainView {
         let (Some(range), Some(emoji)) = (emoji_query(&state.value(), state.cursor()), popup.items.get(index.unwrap_or(popup.index))) else {
             return false;
         };
-        remember_recent_emoji(&mut self.recent_emojis, emoji.text);
+        self.remember_emoji(emoji.text, cx);
         self.insert_in_composer(Some(range), format!("{} ", emoji.text), window, cx);
         true
     }
@@ -1513,7 +1522,7 @@ impl MainView {
         };
         self.timeline.clear_send_failure();
         self.emoji_picker = None;
-        remember_recent_emoji(&mut self.recent_emojis, &key);
+        self.remember_emoji(&key, cx);
         // Déjà posée par quelqu'un avec ou sans sélecteur de variation : on rejoint sa pastille au lieu d'en créer une jumelle.
         let known = self.timeline.reactions_of(&event_id).iter().find(|reaction| same_emoji(&reaction.key, &key));
         let key = known.map_or(key, |reaction| reaction.key.clone());

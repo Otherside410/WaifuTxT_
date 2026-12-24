@@ -11,6 +11,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AppContext, Entity, Keystroke, TestAppContext, WindowHandle};
 use ui::demo::ROOM_ID;
+use ui::settings::{apply, current};
 use ui::{MainEvent, MainView, RoomsState};
 
 type Handle = WindowHandle<Root>;
@@ -251,4 +252,17 @@ fn reacting_joins_the_chip_that_only_differs_by_its_variation_selector(cx: &mut 
     click(cx, handle, "react-0");
     click(cx, handle, "picker-emoji-0");
     assert_eq!(*log.borrow(), ["$real-a 👍\u{fe0f}"]);
+}
+
+#[gpui_kit::test]
+fn recent_emojis_are_read_from_and_written_to_the_settings(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| apply(domain::Settings { recent_emojis: vec!["🔥".to_owned()], ..Default::default() }, cx));
+    let (handle, _view, _log) = open_room(cx);
+    click(cx, handle, "react-0");
+    assert_eq!(label(cx, handle, "picker-recent-0").as_deref(), Some("🔥"), "relus au démarrage");
+    input(cx, handle, "wave");
+    click(cx, handle, "emoji-wave");
+    let recent = cx.update(|cx| current(cx).recent_emojis);
+    assert_eq!(recent, ["👋", "🔥"], "le choix passe par les réglages, que l'application enregistre");
 }
