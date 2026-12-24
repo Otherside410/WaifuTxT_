@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::error::MatrixError;
+use crate::html::message_format;
 use crate::media::{check_upload, fetch_image, mime_for, ImageRequest, MediaCache};
 
 /// Taille d'une page (chargement initial et pagination).
@@ -41,8 +42,8 @@ pub const PAGE_SIZE: u16 = 50;
 pub enum TimelineCommand {
     /// Charger une page plus ancienne.
     LoadOlder,
-    /// Envoyer un message texte dans le salon (chiffré automatiquement par le SDK si le salon l'est). Les mentions `@alice`
-    /// sont étendues à l'envoi (voir [`outgoing_content`]).
+    /// Envoyer un message texte (Markdown, mentions `@alice` étendues, voir [`outgoing_content`]) dans le salon, chiffré par le
+    /// SDK si le salon l'est.
     SendText(String),
     /// Répondre au message `event_id` (`m.in_reply_to`), avec les mêmes mentions que [`Self::SendText`].
     Reply { event_id: String, body: String },
@@ -308,37 +309,27 @@ fn avatar_key(mxc: &str) -> String {
     domain::avatar_key(mxc)
 }
 
-/// Contenu à envoyer pour la saisie `text`. Sans mention : texte brut. Avec mentions : `body` porte les identifiants
-/// complets (ce que lit le client web), `formatted_body` un lien `matrix.to` par mention (ce qu'Element affiche en pastille)
-/// et `m.mentions` la liste des utilisateurs à notifier — jamais moi (`own`), comme l'exige la spécification.
+/// Contenu à envoyer pour la saisie Markdown `text`. Sans mise en forme ni mention : texte brut. Sinon `body` est la saisie,
+/// où les mentions portent l'identifiant complet (ce que lit le client web), `formatted_body` sa traduction HTML avec un lien
+/// `matrix.to` par mention (ce qu'Element affiche en pastille) et `m.mentions` la liste des utilisateurs à notifier — jamais
+/// moi (`own`), comme l'exige la spécification.
 fn outgoing_content(text: &str, members: &[MemberVm], own: Option<&SdkUserId>) -> RoomMessageEventContentWithoutRelation {
-    let (mut body, mut html) = (String::new(), String::new());
-    let mut mentioned = Vec::new();
-    let mut copied = 0;
-    for mention in find_mentions(text, members) {
-        let Ok(user) = SdkUserId::parse(&mention.user_id) else {
-            continue;
-        };
-        let before = &text[copied..mention.range.start];
-        body.push_str(before);
-        body.push_str(user.as_str());
-        html.push_str(&escape_html(before));
-        let label = mention.name.as_deref().unwrap_or(user.as_str());
-        html.push_str(&format!("<a href=\"{}\">{}</a>", user.matrix_to_uri(), escape_html(label)));
-        copied = mention.range.end;
-        mentioned.push(user);
-    }
-    if mentioned.is_empty() {
+    let (html, user_ids) = domain::formatted_message(text, members);
+    let Some(html) = html else {
         return RoomMessageEventContentWithoutRelation::text_plain(text);
+    };
+    let mut body = String::new();
+    let mut copied = 0;
+    // Un `@alice` dans du code n'est pas une mention : il reste tel quel.
+    for mention in find_mentions(text, members).into_iter().filter(|mention| user_ids.contains(&mention.user_id)) {
+        body.push_str(&text[copied..mention.range.start]);
+        body.push_str(&mention.user_id);
+        copied = mention.range.end;
     }
     body.push_str(&text[copied..]);
-    html.push_str(&escape_html(&text[copied..]));
-    mentioned.retain(|user| Some(&**user) != own);
-    RoomMessageEventContentWithoutRelation::text_html(body, html).add_mentions(Mentions::with_user_ids(mentioned))
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\n', "<br>")
+    let content = RoomMessageEventContentWithoutRelation::text_html(body, html);
+    let mentioned: Vec<_> = user_ids.iter().filter_map(|id| SdkUserId::parse(id).ok()).filter(|user| Some(&**user) != own).collect();
+    if user_ids.is_empty() { content } else { content.add_mentions(Mentions::with_user_ids(mentioned)) }
 }
 
 /// Met en file une réponse à `event_id`. Dans un fil, la réponse y reste et vise bien ce message (pas un simple repli).
@@ -502,12 +493,14 @@ fn to_event_vm(
     let mut edited = false;
     let mut media: Option<MediaVm> = None;
     let mut mentions = Vec::new();
+    let mut blocks = Vec::new();
     let (body, mut state) = match &content.kind {
         MsgLikeKind::Message(message) => {
             edited = message.is_edited();
             mentions = message.mentions().iter().flat_map(|m| &m.user_ids).map(ToString::to_string).collect();
             let (text, vm) = message_content(message.msgtype(), requests);
             media = vm;
+            blocks = message_format(message.msgtype());
             (text, EventState::Normal)
         }
         MsgLikeKind::UnableToDecrypt(_) => {
@@ -583,6 +576,7 @@ fn to_event_vm(
         is_own: event.is_own(),
         edited,
         read_by,
+        blocks,
         media,
         reply: reply_of(event, content).map(reply_vm),
         mentions,
@@ -847,6 +841,7 @@ pub async fn run_timeline(
 #[cfg(test)]
 mod tests {
     use chrono::{FixedOffset, Utc};
+    use matrix_sdk::ruma::events::room::message::ReplacementMetadata;
 
     use super::*;
 
@@ -1162,5 +1157,50 @@ mod tests {
         assert!(!is_genuine_reply(true, Some(&json(serde_json::json!({ "is_falling_back": true })))));
         assert!(!is_genuine_reply(true, Some(&json(serde_json::json!({})))), "absent : repli, comme le client web");
         assert!(is_genuine_reply(true, None), "écho local : seule une vraie réponse part d'ici dans un fil");
+    }
+
+    #[test]
+    fn a_formatted_message_is_sent_with_its_source_as_body_and_our_html() {
+        assert_eq!(
+            serde_json::to_value(outgoing_content("**gras** <b>\n- a", &[], None)).expect("json"),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "**gras** <b>\n- a",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<p><strong>gras</strong> &lt;b&gt;</p><ul><li>a</li></ul>",
+            })
+        );
+    }
+
+    #[test]
+    fn a_mention_and_markdown_are_sent_together_but_code_mentions_nobody() {
+        assert_eq!(
+            sent_json("**@alice** `@bob`", "@carol:localhost"),
+            serde_json::json!({
+                "msgtype": "m.text",
+                "body": "**@alice:localhost** `@bob`",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<a href=\"https://matrix.to/#/@alice:localhost\"><strong>Alice &lt;3</strong></a> <code>@bob</code>",
+                "m.mentions": { "user_ids": ["@alice:localhost"] },
+            })
+        );
+    }
+
+    #[test]
+    fn a_plain_message_is_sent_as_before() {
+        assert_eq!(
+            serde_json::to_value(outgoing_content("bonjour <b> à\ntous", &[], None)).expect("json"),
+            serde_json::json!({ "msgtype": "m.text", "body": "bonjour <b> à\ntous" })
+        );
+    }
+
+    #[test]
+    fn an_edit_carries_the_html_in_its_new_content() {
+        let target = SdkEventId::parse("$cible").expect("id");
+        let content = outgoing_content("*neuf*", &[], None).make_replacement(ReplacementMetadata::new(target, None));
+        let json = serde_json::to_value(content).expect("json");
+        assert_eq!(json["m.new_content"]["body"], "*neuf*");
+        assert_eq!(json["m.new_content"]["formatted_body"], "<em>neuf</em>");
+        assert_eq!(json["m.relates_to"]["rel_type"], "m.replace");
     }
 }

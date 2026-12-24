@@ -1,9 +1,11 @@
-//! Types purs du domaine WaifuChat : aucune I/O, aucune dépendance.
+//! Types purs du domaine WaifuChat : aucune I/O ; seule dépendance, l'analyseur Markdown (`markdown`, pur lui aussi).
 
 use std::fmt;
 
 mod connection;
 mod event;
+mod highlight;
+mod markup;
 mod media;
 mod recovery;
 mod room;
@@ -18,6 +20,10 @@ pub use event::{
     remember_recent_emoji, ReactionVm, ReplyVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
     MAX_RECENT_EMOJIS, QUICK_EMOJIS, REDACTED_PLACEHOLDER,
     TYPING_IDLE_MS, TYPING_RESEND_MS, UNDECRYPTABLE_PLACEHOLDER,
+};
+pub use highlight::{highlight, Token};
+pub use markup::{
+    formatted_message, is_mention_link, list_marker, markdown_blocks, mention_spans, message_blocks, needs_full_view, preview, trim_blocks, Block, Span, Style, MAX_NESTING,
 };
 pub use media::{
     avatar_key,

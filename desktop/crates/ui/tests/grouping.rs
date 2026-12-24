@@ -22,6 +22,7 @@ fn msg(tag: &str, sender: &str, ts: u64, own: bool) -> EventVm {
         is_own: own,
         edited: false,
         read_by: Vec::new(),
+        blocks: Vec::new(),
         media: None,
         reply: None,
         mentions: Vec::new(),

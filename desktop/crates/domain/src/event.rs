@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::media::{sniff_image_format, MediaLoad, MediaPayload, MediaVm};
-use crate::{EventId, MemberVm, RoomId};
+use crate::{message_blocks, Block, EventId, MemberVm, RoomId};
 
 /// État d'affichage d'un message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +139,8 @@ pub struct EventVm {
     pub reply: Option<ReplyVm>,
     /// Identifiants des utilisateurs mentionnés (`m.mentions.user_ids`).
     pub mentions: Vec<String>,
+    /// Mise en forme du message ; vide : `body` s'affiche tel quel. `body` reste la source à modifier.
+    pub blocks: Vec<Block>,
 }
 
 impl EventVm {
@@ -201,6 +203,7 @@ pub fn apply_edit(events: &mut [EventVm], target: &EventId, new_body: &str) -> b
     match events.iter_mut().find(|e| e.event_id.as_ref() == Some(target)) {
         Some(event) if event.state != EventState::Supprime => {
             event.body = new_body.to_owned();
+            event.blocks = message_blocks(new_body);
             event.edited = true;
             true
         }
@@ -213,6 +216,7 @@ pub fn redact_event(events: &mut [EventVm], target: &EventId) -> bool {
     match events.iter_mut().find(|e| e.event_id.as_ref() == Some(target)) {
         Some(event) => {
             event.body = REDACTED_PLACEHOLDER.to_owned();
+            event.blocks = Vec::new();
             event.state = EventState::Supprime;
             event.edited = false;
             true
@@ -711,6 +715,7 @@ mod tests {
             is_own: false,
             edited: false,
             read_by: Vec::new(),
+            blocks: Vec::new(),
             media: None,
             reply: None,
             mentions: Vec::new(),
@@ -1389,5 +1394,16 @@ mod tests {
         });
         let failure = state.send_failure().expect("échec mémorisé");
         assert_eq!((failure.text.as_str(), &failure.action), ("brouillon", &FailedAction::Reply(EventId::from("$cible"))));
+    }
+
+    #[test]
+    fn a_local_edit_or_deletion_updates_the_formatting() {
+        let target = EventId::from("$1");
+        let mut events = vec![ev("$1", 1)];
+        assert!(apply_edit(&mut events, &target, "**neuf**"));
+        assert_eq!(events[0].blocks, message_blocks("**neuf**"));
+        assert!(!events[0].blocks.is_empty());
+        assert!(redact_event(&mut events, &target));
+        assert!(events[0].blocks.is_empty(), "rien du message supprimé ne reste affiché");
     }
 }

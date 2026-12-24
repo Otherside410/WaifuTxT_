@@ -4,6 +4,7 @@ pub mod demo;
 pub mod grouping;
 pub mod login;
 pub mod main_view;
+mod markup;
 pub mod modal;
 pub mod settings;
 pub mod theme;

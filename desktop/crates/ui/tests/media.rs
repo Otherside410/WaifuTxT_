@@ -79,6 +79,7 @@ fn the_image_box_does_not_move_between_loading_and_decoded(cx: &mut TestAppConte
         read_by: Vec::new(),
         reply: None,
         mentions: Vec::new(),
+        blocks: Vec::new(),
         media: Some(MediaVm {
             key: key.into(),
             kind: MediaKind::Image,
@@ -358,6 +359,7 @@ fn a_loading_image_keeps_its_placeholder_and_opens_nothing(cx: &mut TestAppConte
         read_by: Vec::new(),
         reply: None,
         mentions: Vec::new(),
+        blocks: Vec::new(),
         media: Some(MediaVm {
             key: "mxc://demo/jamais-arrive".into(),
             kind: MediaKind::Image,
@@ -479,6 +481,7 @@ fn row_of_an_image_with_body(cx: &mut TestAppContext, body: &str, payload: Media
         read_by: Vec::new(),
         reply: None,
         mentions: Vec::new(),
+        blocks: Vec::new(),
         media: Some(MediaVm {
             key: key.into(),
             kind: MediaKind::Image,

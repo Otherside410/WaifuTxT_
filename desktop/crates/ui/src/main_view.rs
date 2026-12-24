@@ -11,7 +11,7 @@ use std::sync::Arc;
 use domain::{
     auto_capital, avatar_key, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
     MemberVm, Presence, ReplyVm, RichText, SpanKind,
-    last_read_marker, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
+    last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
     RoomKind, RoomVm, TimelineState, TimelineStatus, TimelineUpdate, TypingThrottle,
@@ -28,6 +28,7 @@ use gpui_kit::*;
 
 use crate::demo;
 use crate::grouping::{actions_visible_at_rest, avatar_slot, send_enabled, starts_group, status_suffix};
+use crate::markup;
 use crate::modal::ModalState;
 use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
 use crate::theme_gpui::Palette;
@@ -44,6 +45,8 @@ const BODY_TEXT_SIZE: f32 = 13.0;
 const META_TEXT_SIZE: f32 = 11.0;
 /// Bande de légende de la visionneuse, sous l'image.
 const VIEWER_CAPTION_HEIGHT: f32 = 20.0;
+/// Largeur maximale du panneau qui affiche un message en entier.
+const READER_MAX_WIDTH: f32 = 760.0;
 /// On demande une page plus ancienne quand la vue est à moins de N lignes du haut de la liste.
 const PAGINATE_THRESHOLD_ROWS: f32 = 5.0;
 /// Sous ce nombre de lignes chargées, la liste ne remplit peut-être pas la fenêtre : on pagine d'office.
@@ -301,6 +304,9 @@ pub struct MainView {
     /// Visionneuse plein écran ouverte (`None` : fermée) et son focus, pris à l'ouverture pour que Échap la ferme.
     viewer: Option<ViewerState>,
     viewer_focus: FocusHandle,
+    /// Message mis en forme affiché en entier (identifiant stable, `None` : fermé) et son focus, comme la visionneuse.
+    reader: Option<EventId>,
+    reader_focus: FocusHandle,
     user_label: String,
     rooms: RoomsState,
     /// Liaison avec le serveur : bandeau « connexion » / « hors ligne » tant que ce n'est pas `Online`.
@@ -405,6 +411,8 @@ impl MainView {
             list_pinned: true,
             viewer: None,
             viewer_focus: cx.focus_handle(),
+            reader: None,
+            reader_focus: cx.focus_handle(),
             keys: KeyStatus::Unknown,
             modal: ModalState::default(),
             key_input,
@@ -652,6 +660,17 @@ impl MainView {
         view
     }
 
+    /// Démonstration du Markdown : `--demo-timeline` avec deux messages mis en forme, le second ouvert en entier.
+    pub fn demo_markdown(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::demo_timeline(window, cx);
+        let room = RoomId::from(demo::ROOM_ID);
+        view.apply_timeline(TimelineUpdate::Events { room, events: demo::markdown_events(), at_start: None }, cx);
+        if let Some(id) = view.timeline.events().last().map(|event| event.id.clone()) {
+            view.open_reader(id, window, cx);
+        }
+        view
+    }
+
     /// Présence d'un seul utilisateur : ne redessine que si elle a changé (pas de rechargement de la timeline).
     pub fn apply_presence(&mut self, user_id: &str, state: Presence, cx: &mut Context<Self>) {
         if self.timeline.set_presence(user_id, state) {
@@ -701,6 +720,7 @@ impl MainView {
         self.mention = None;
         self.pending_delete = None;
         self.reaction_picker = None;
+        self.reader = None;
         self.stop_typing(cx);
         self.timeline.select(id.clone());
         self.scroll = UniformListScrollHandle::new();
@@ -1344,6 +1364,7 @@ impl MainView {
             is_own: true,
             edited: false,
             read_by: Vec::new(),
+            blocks: Vec::new(),
             media: Some(media),
             reply: None,
             mentions: Vec::new(),
@@ -1388,6 +1409,7 @@ impl MainView {
             sender_id: String::new(),
             timestamp_ms: last_ts + 60_000,
             time_label: String::new(),
+            blocks: domain::message_blocks(&body),
             body,
             state: EventState::Local,
             event_id: None,
@@ -1892,6 +1914,101 @@ impl MainView {
         }
     }
 
+    /// Affiche en entier un message que la timeline résume sur une ligne, et prend le focus (pour que Échap le ferme).
+    fn open_reader(&mut self, id: EventId, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader = Some(id);
+        window.focus(&self.reader_focus, cx);
+        cx.notify();
+    }
+
+    fn close_reader(&mut self, cx: &mut Context<Self>) {
+        if self.reader.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Message mis en forme en entier, dans un panneau défilant ; Échap, « Fermer » ou un clic hors du panneau le ferme. Le
+    /// message est relu à chaque rendu : une modification reçue s'y voit, une suppression ferme le panneau.
+    fn message_reader(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = Palette::of(cx);
+        let id = self.reader.as_ref()?;
+        let event = self.timeline.events().iter().find(|event| &event.id == id && !event.blocks.is_empty())?;
+        let label = SharedString::from(format!("Message de {}", event.sender_name));
+        Some(
+            div()
+                .id("message-reader")
+                .track_focus(&self.reader_focus)
+                .absolute()
+                .size_full()
+                .occlude()
+                .bg(p.scrim)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_reader(cx);
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.close_reader(cx)))
+                .child(
+                    div()
+                        .id("message-reader-panel")
+                        .w_full()
+                        .max_w(px(READER_MAX_WIDTH))
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
+                        .rounded_lg()
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.border)
+                        // Un clic dans le panneau ne ferme pas : on coupe la propagation du bouton enfoncé.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .p_3()
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(div().text_size(px(BODY_TEXT_SIZE)).text_color(p.text).child(event.sender_name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(META_TEXT_SIZE))
+                                        .text_color(p.text_secondary)
+                                        .child(event.time_label.clone()),
+                                )
+                                .child(
+                                    Button::new("message-reader-close")
+                                        .label("Fermer")
+                                        .small()
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_reader(cx))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("message-reader-scroll")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .text_size(px(BODY_TEXT_SIZE))
+                                .text_color(p.text)
+                                .child(markup::render_blocks(&event.blocks, &p, cx)),
+                        )
+                        .test_support()
+                        .aria_label("Contenu du message"),
+                )
+                .test_support()
+                .aria_label(label)
+                .into_any_element(),
+        )
+    }
+
     /// Visionneuse plein écran : voile `p.background` à 90 %, image entière (`Contain`) ; Échap ou un clic hors
     /// de l'image la ferme.
     fn media_viewer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2081,8 +2198,10 @@ impl MainView {
             (Some(m), _) => m.with_caption(&event.body, &m.summary()),
             (None, _) => event.body.clone(),
         };
+        // Message mis en forme : son résumé sur une ligne remplace la source Markdown.
+        let summary = if event.media.is_none() { mention_spans(preview(&event.blocks), members, &event.mentions) } else { Vec::new() };
         let rich = rich_text(&body_text, members, &event.mentions);
-        let body_text = rich.text.clone();
+        let body_text = if summary.is_empty() { rich.text.clone() } else { summary.iter().map(|span| span.text.as_str()).collect() };
         // « Réagir » et « Répondre » : tout message confirmé et sain, le mien ou non ; « Copier » : s'il a du texte ;
         // modifier/supprimer : le mien seulement.
         let actions = event.event_id.clone().filter(|_| event.state == EventState::Normal).map(|event_id| {
@@ -2162,9 +2281,40 @@ impl MainView {
             .when(has_reactions, |line| line.h(px(REACTION_TEXT_LINE_HEIGHT)).line_height(px(REACTION_TEXT_LINE_HEIGHT)))
             .when(deleted, |row| row.italic())
             .text_color(body_color)
-            .child(rich_body(&event.id, rich, &p))
+            .child(if summary.is_empty() {
+                rich_body(&event.id, rich, &p)
+            } else {
+                markup::inline(SharedString::from(format!("body-links-{}", event.id)), &summary, &p, cx)
+            })
             .test_support()
             .aria_label(SharedString::from(body_text.clone()));
+        // Avant le texte : les actions de la ligne, posées à droite au survol, ne le recouvrent pas.
+        let full_id = event.id.clone();
+        let full_button = (event.media.is_none() && needs_full_view(&event.blocks)).then(|| {
+            div()
+                .id(SharedString::from(format!("full-{index}")))
+                .flex_none()
+                .px_1()
+                .rounded_sm()
+                .bg(p.field)
+                .text_size(px(META_TEXT_SIZE))
+                .text_color(p.link)
+                .cursor_pointer()
+                .hover(|style| style.bg(p.hover))
+                .child("Voir tout")
+                // Comme une vignette : ouvrir le message ne sélectionne pas la ligne.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| this.open_reader(full_id.clone(), window, cx)))
+                .test_support()
+                .aria_label("Afficher le message en entier")
+        });
+        let body = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(full_button)
+            .child(div().flex_1().min_w_0().child(body));
         // Rangée de pastilles **sous** le corps : jamais à sa place, hauteur fixe, dans les 48 px de la ligne.
         let chips = has_reactions.then(|| {
             div()
@@ -2744,5 +2894,6 @@ impl Render for MainView {
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
             .children(self.settings.clone())
+            .children(self.message_reader(cx))
     }
 }

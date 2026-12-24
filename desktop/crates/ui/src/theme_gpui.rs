@@ -46,6 +46,7 @@ pub struct Palette {
     pub link: Hsla,
     pub mention: Hsla,
     pub mention_bg: Hsla,
+    pub info: Hsla,
     /// Fond des champs de saisie (`bg-bg-tertiary`) : posé explicitement, le kit ne rend que 30 % de `input`.
     pub field: Hsla,
     pub scrim: Hsla,
@@ -85,6 +86,7 @@ impl Palette {
             link: t.accent.link.hsla(),
             mention: t.accent.mention.hsla(),
             mention_bg: t.accent.mention_bg.hsla(),
+            info: t.status.info.hsla(),
             field: s.bg_tertiary.hsla(),
             avatar_fallbacks: [
                 t.accent.base.hsla(),
