@@ -64,6 +64,8 @@ const DEMO_REPLY_FLAG: &str = "--demo-reply";
 const DEMO_SETTINGS_FLAG: &str = "--demo-settings";
 /// Démonstration du Markdown : deux messages mis en forme, le second ouvert en entier.
 const DEMO_MARKDOWN_FLAG: &str = "--demo-markdown";
+/// Démonstration de la gestion des salons : rail des espaces, sous-espace, invitation, boutons de gestion.
+const DEMO_ROOMS_FLAG: &str = "--demo-rooms";
 /// Banc W06 : fait défiler 5 000 messages de démonstration dans une vraie fenêtre, imprime les intervalles entre rendus
 /// (médiane / p95 / max) et le nombre de lignes construites par rendu, puis quitte. Ni réseau, ni client Matrix.
 const BENCH_TIMELINE_FLAG: &str = "--bench-timeline";
@@ -84,12 +86,14 @@ fn main() -> ExitCode {
     let demo_reply = args.iter().any(|arg| arg == DEMO_REPLY_FLAG);
     let demo_settings = args.iter().any(|arg| arg == DEMO_SETTINGS_FLAG);
     let demo_markdown = args.iter().any(|arg| arg == DEMO_MARKDOWN_FLAG);
+    let demo_rooms = args.iter().any(|arg| arg == DEMO_ROOMS_FLAG);
     let demo_viewer = args.iter().any(|arg| arg == DEMO_VIEWER_FLAG);
     let demo_media = demo_viewer || args.iter().any(|arg| arg == DEMO_MEDIA_FLAG);
     let demo_send = args.iter().any(|arg| arg == DEMO_SEND_FLAG);
     let demo_timeline = demo_reply
         || demo_settings
         || demo_markdown
+        || demo_rooms
         || demo_presence
         || demo_picker
         || demo_media
@@ -156,6 +160,8 @@ fn main() -> ExitCode {
                         MainView::demo_settings(window, cx)
                     } else if demo_markdown {
                         MainView::demo_markdown(window, cx)
+                    } else if demo_rooms {
+                        MainView::demo_rooms(window, cx)
                     } else if demo_picker {
                         MainView::demo_picker(window, cx)
                     } else if demo_presence {

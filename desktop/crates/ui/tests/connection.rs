@@ -20,7 +20,7 @@ fn a_local_snapshot_lists_the_known_rooms_at_once_under_a_connecting_banner(cx: 
         });
         window.render_frame(cx);
         assert!(window.try_find("rooms-state").is_none(), "plus de « Synchronisation… »");
-        for room in ["room-0", "room-1", "room-2"] {
+        for room in ["space-0", "room-1", "room-2"] {
             assert!(window.try_find(room).is_some(), "salon du store absent : {room}");
         }
         assert_eq!(window.find("connection-banner").label(), Some("Connexion au serveur…"));

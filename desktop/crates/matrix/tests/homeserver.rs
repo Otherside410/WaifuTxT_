@@ -1168,3 +1168,66 @@ async fn a_reply_with_a_mention_reaches_the_other_member_with_its_quote() {
     assert!(html.contains(&format!("https://matrix.to/#/{alice_id}")), "{html}");
     pair.stop().await;
 }
+
+/// T15 — gestion des salons (GH59) : alice crée un espace, un salon dedans et le renomme ; elle ouvre un message direct avec bob
+///       (le même au second appel) ; bob voit l'invitation, l'accepte, puis marque le salon lu et le quitte. Avec les clients de
+///       la crate seulement, comme l'application.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exige un homeserver : WAIFU_IT_HOMESERVER=http://127.0.0.1:8008 puis --ignored"]
+async fn rooms_spaces_and_direct_messages_are_managed_through_room_commands() {
+    use domain::{RoomCommand, RoomKind, RoomVm, UserId};
+    use matrix::{room_list, run_room_command};
+
+    async fn until(client: &Client, what: &str, ready: impl Fn(&[RoomVm]) -> bool) -> Vec<RoomVm> {
+        let started = Instant::now();
+        loop {
+            let rooms = room_list(client).await;
+            if ready(&rooms) {
+                return rooms;
+            }
+            assert!(started.elapsed() < WAIT, "délai dépassé en attendant : {what}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    let (alice_account, bob_account) = credentials();
+    let dirs = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+    let (alice, bob) = (sign_in(&alice_account, dirs.0.path()).await, sign_in(&bob_account, dirs.1.path()).await);
+    let (alice_sync, bob_sync) = (Sync::start(&alice), Sync::start(&bob));
+
+    let space = run_room_command(&alice, RoomCommand::CreateSpace { name: unique("espace"), public: false }).await.expect("espace créé").open.expect("espace");
+    let command = RoomCommand::CreateRoom { name: unique("salon"), public: false, space: space.clone() };
+    let created = run_room_command(&alice, command).await.expect("salon créé");
+    assert_eq!(created.warning, None);
+    let room = created.open.expect("salon");
+    let renamed = unique("renomme");
+    run_room_command(&alice, RoomCommand::Rename { room: room.clone(), name: renamed.clone() }).await.expect("renommé");
+    let rooms = until(&alice, "le salon renommé et rattaché", |rooms| {
+        rooms.iter().any(|r| r.id == room && r.name == renamed) && rooms.iter().any(|r| r.id == space && r.children.contains(&room))
+    })
+    .await;
+    let vm = rooms.iter().find(|r| r.id == space).expect("espace");
+    assert!(vm.kind == RoomKind::Space && vm.can_add_rooms && vm.can_rename);
+
+    let bob_id = UserId::from(bob.user_id().expect("bob").as_str());
+    let direct = run_room_command(&alice, RoomCommand::OpenDirect(bob_id.clone())).await.expect("message direct").open.expect("salon");
+    let again = run_room_command(&alice, RoomCommand::OpenDirect(bob_id)).await.expect("retrouvé").open.expect("salon");
+    assert_eq!(direct, again, "un second appel ne crée pas de doublon");
+
+    // Un message direct d'une exécution précédente peut exister : bob n'a alors pas de nouvelle invitation.
+    let seen = until(&bob, "le message direct chez bob", |rooms| rooms.iter().any(|r| r.id == direct)).await;
+    if seen.iter().any(|r| r.id == direct && r.invite.is_some()) {
+        run_room_command(&bob, RoomCommand::AcceptInvite(direct.clone())).await.expect("invitation acceptée");
+    }
+    let rooms = until(&bob, "le message direct rejoint", |rooms| rooms.iter().any(|r| r.id == direct && r.invite.is_none())).await;
+    assert_eq!(rooms.iter().find(|r| r.id == direct).expect("DM").kind, RoomKind::Dm);
+    run_room_command(&bob, RoomCommand::MarkRead(vec![direct.clone()])).await.expect("lu");
+    let left = run_room_command(&bob, RoomCommand::Leave(direct.clone())).await.expect("quitté");
+    assert!(left.rooms.iter().all(|r| r.id != direct));
+
+    for room in [direct, room, space] {
+        run_room_command(&alice, RoomCommand::Leave(room)).await.expect("nettoyage");
+    }
+    alice_sync.stop().await;
+    bob_sync.stop().await;
+}

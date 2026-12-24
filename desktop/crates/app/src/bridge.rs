@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use domain::{LoginRequest, RecoveryKey, RoomId, Session, TimelineUpdate};
+use domain::{LoginRequest, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate};
 use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
@@ -188,6 +188,11 @@ impl Bridge {
     /// Déverrouille le Secret Storage ; la clé est consommée et jamais journalisée.
     pub fn recover(&self, client: Client, key: RecoveryKey) -> oneshot::Receiver<Result<(), String>> {
         self.run(async move { matrix::recover(&client, key).await.map_err(|e| e.to_string()) })
+    }
+
+    /// Exécute une opération sur les salons (création, départ, invitation…).
+    pub fn room_command(&self, client: Client, command: RoomCommand) -> oneshot::Receiver<Result<RoomOutcome, String>> {
+        self.run(async move { matrix::run_room_command(&client, command).await })
     }
 
     /// Ouvre la timeline d'un salon sur Tokio ; les mises à jour arrivent sur le receveur.

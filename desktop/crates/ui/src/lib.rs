@@ -7,6 +7,7 @@ pub mod main_view;
 mod markup;
 pub mod modal;
 pub mod settings;
+pub mod room_dialog;
 pub mod theme;
 pub mod theme_gpui;
 pub mod timeline_proto;

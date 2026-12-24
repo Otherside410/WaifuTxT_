@@ -180,6 +180,19 @@ impl AppRoot {
                     timeline.load_older();
                 }
             }
+            MainEvent::Room(command) => {
+                let Screen::SignedIn { client, .. } = &this.screen else {
+                    return;
+                };
+                let receiver = this.bridge.room_command(client.clone(), command.clone());
+                let (main, command) = (main.downgrade(), command.clone());
+                cx.spawn_in(window, async move |_, cx| {
+                    let outcome =
+                        receiver.await.unwrap_or_else(|_| Err("tâche interrompue".to_owned()));
+                    main.update(cx, |main, cx| main.finish_room_command(&command, outcome, cx)).ok();
+                })
+                .detach();
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;

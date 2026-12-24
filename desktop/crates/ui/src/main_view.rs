@@ -4,13 +4,13 @@
 use std::cell::RefCell;
 use std::fmt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use domain::{
-    auto_capital, avatar_key, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
-    MemberVm, Presence, ReplyVm, RichText, SpanKind,
+    auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
+    MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -31,7 +31,10 @@ use crate::grouping::{actions_visible_at_rest, avatar_slot, send_enabled, starts
 use crate::markup;
 use crate::modal::ModalState;
 use crate::settings::{self, waifu_portrait, SettingsClosed, SettingsView};
+use crate::room_dialog::RoomDialog;
 use crate::theme_gpui::Palette;
+
+mod rooms;
 
 const SIDEBAR_WIDTH: f32 = 280.0;
 /// Hauteur **constante** d'une ligne de message : prérequis de la virtualisation (`uniform_list`).
@@ -157,6 +160,8 @@ pub enum MainEvent {
     SendAttachment { room: RoomId, path: String },
     /// Ajouter ou retirer ma réaction `key` sur le message `event_id` (le SDK décide selon l'état courant).
     ToggleReaction { room: RoomId, event_id: EventId, key: String },
+    /// Opération sur les salons ; son résultat revient par [`MainView::finish_room_command`].
+    Room(RoomCommand),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -365,6 +370,16 @@ pub struct MainView {
     recent_emojis: Vec<String>,
     /// Fenêtre « Paramètres » ouverte.
     settings: Option<Entity<SettingsView>>,
+    /// Espace choisi dans le rail ; `None` : accueil (messages directs et salons sans espace).
+    selected_space: Option<RoomId>,
+    /// Fenêtre de gestion des salons ouverte, son champ de saisie et son focus (pour qu'Échap la ferme sans champ).
+    dialog: Option<RoomDialog>,
+    dialog_input: Entity<InputState>,
+    dialog_focus: FocusHandle,
+    /// Invitations dont la réponse est en cours d'envoi : leurs boutons sont désactivés.
+    pending_invites: HashSet<RoomId>,
+    /// Salons que l'on vient de marquer lus, avec leur compteur d'avant (voir `reconcile_rooms`).
+    marked_read: HashMap<RoomId, u32>,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -377,6 +392,13 @@ impl MainView {
         cx.subscribe_in(&key_input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_key(window, cx);
+            }
+        })
+        .detach();
+        let dialog_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&dialog_input, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_dialog(cx);
             }
         })
         .detach();
@@ -436,6 +458,12 @@ impl MainView {
             picker_dismissed: None,
             recent_emojis: Vec::new(),
             settings: None,
+            selected_space: None,
+            dialog: None,
+            dialog_input,
+            dialog_focus: cx.focus_handle(),
+            pending_invites: HashSet::new(),
+            marked_read: HashMap::new(),
         }
     }
 
@@ -461,7 +489,8 @@ impl MainView {
         view
     }
 
-    pub fn set_rooms(&mut self, rooms: RoomsState, cx: &mut Context<Self>) {
+    pub fn set_rooms(&mut self, mut rooms: RoomsState, cx: &mut Context<Self>) {
+        self.reconcile_rooms(&mut rooms);
         // Une sélection dont le salon a disparu est abandonnée.
         if let (Some(selected), RoomsState::Ready(list)) = (self.timeline.room(), &rooms) {
             if !list.iter().any(|r| &r.id == selected) {
@@ -1799,7 +1828,7 @@ impl MainView {
             .aria_label(accessible_name)
     }
 
-    fn section_title(label: &'static str, p: Palette) -> impl IntoElement {
+    fn section_title(label: String, p: Palette) -> impl IntoElement {
         div().px_2().pt_3().pb_1().text_xs().text_color(p.text_secondary).child(label)
     }
 
@@ -1821,28 +1850,7 @@ impl MainView {
                 .text_color(p.error)
                 .child(message.clone())
                 .into_any_element(),
-            RoomsState::Ready(rooms) if rooms.is_empty() => div()
-                .p_3()
-                .text_sm()
-                .text_color(p.text_secondary)
-                .child("Aucun salon pour l'instant.")
-                .into_any_element(),
-            RoomsState::Ready(rooms) => {
-                let mut column = div().flex().flex_col().gap_1().p_2();
-                let mut last_kind = None;
-                for (index, room) in rooms.iter().enumerate() {
-                    if last_kind != Some(room.kind) {
-                        column = column.child(Self::section_title(match room.kind {
-                            RoomKind::Space => "ESPACES",
-                            RoomKind::Room => "SALONS",
-                            RoomKind::Dm => "MESSAGES DIRECTS",
-                        }, p));
-                        last_kind = Some(room.kind);
-                    }
-                    column = column.child(self.room_row(index, room, cx));
-                }
-                column.into_any_element()
-            }
+            RoomsState::Ready(_) => self.room_sections(cx),
         }
     }
 
@@ -2558,7 +2566,11 @@ impl MainView {
             .border_b_1()
             .border_color(p.border)
             .text_color(p.text)
-            .child(title.clone())
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title.clone()))
+            .children(self.open_room_buttons(&room, cx))
             .test_support()
             .aria_label(SharedString::from(title));
 
@@ -2869,6 +2881,7 @@ impl Render for MainView {
                     .test_support()
                     .aria_label(SharedString::from(text))
             }))
+            .children(self.space_heading(cx))
             .child(div().id("rooms-scroll").flex_1().overflow_y_scroll().child(self.sidebar_body(cx)))
             .child(footer)
             .test_support()
@@ -2889,8 +2902,10 @@ impl Render for MainView {
             .relative()
             .bg(p.background)
             .flex()
+            .child(self.space_rail(cx))
             .child(sidebar)
             .child(center)
+            .children(self.room_dialog(cx))
             .children(self.recovery_modal(cx))
             .children(self.media_viewer(cx))
             .children(self.settings.clone())
