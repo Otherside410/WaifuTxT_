@@ -40,6 +40,8 @@ pub struct Settings {
     pub typing_style: TypingStyle,
     /// Garder la session sur le disque ; sinon elle ne vit que le temps de l'application.
     pub persist_session: bool,
+    /// Notifications de bureau pour les nouveaux messages.
+    pub notifications: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             waifu: WaifuId::default(),
             typing_style: TypingStyle::default(),
             persist_session: true,
+            notifications: true,
         }
     }
 }
@@ -74,13 +77,14 @@ fn read<T: Copy>(names: &[(T, &'static str)], text: &str, slot: &mut T) {
 impl Settings {
     pub fn to_text(&self) -> String {
         format!(
-            "theme={}\naccent={}\nwaifu={}\nwaifu_choisie={}\nfrappe={}\ngarder_session={}\n",
+            "theme={}\naccent={}\nwaifu={}\nwaifu_choisie={}\nfrappe={}\ngarder_session={}\nnotifications={}\n",
             name(&THEMES, self.theme),
             self.accent,
             name(&SWITCH, self.waifu_enabled),
             name(&WAIFUS, self.waifu),
             name(&TYPING_STYLES, self.typing_style),
             name(&SWITCH, self.persist_session),
+            name(&SWITCH, self.notifications),
         )
     }
 
@@ -96,6 +100,7 @@ impl Settings {
                 "waifu_choisie" => read(&WAIFUS, value, &mut settings.waifu),
                 "frappe" => read(&TYPING_STYLES, value, &mut settings.typing_style),
                 "garder_session" => read(&SWITCH, value, &mut settings.persist_session),
+                "notifications" => read(&SWITCH, value, &mut settings.notifications),
                 _ => {}
             }
         }
@@ -123,6 +128,7 @@ mod tests {
                     waifu,
                     typing_style,
                     persist_session: !flag,
+                    notifications: flag,
                 };
                 assert_eq!(Settings::from_text(&settings.to_text()), settings);
             }

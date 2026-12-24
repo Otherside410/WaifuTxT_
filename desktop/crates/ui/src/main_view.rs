@@ -11,7 +11,7 @@ use std::sync::Arc;
 use domain::{
     auto_capital, avatar_key, Badge, localpart, mention_insertion, mention_query, mention_suggestions, quote_preview, rich_text,
     MemberVm, Presence, ReplyVm, RichText, RoomCommand, SpanKind, KeyFileRequest, UserId, VerificationCommand, ProfileCommand, ProfileSection,
-    ProfileUpdate,
+    ProfileUpdate, DesktopSettings,
     last_read_marker, mention_spans, needs_full_view, preview, ConnectionState, media_display, prepare_message, read_by_label, sniff_image_format,
     remember_recent_emoji, typing_label, validate_recovery_key, EventId, EventState, EventVm, FailedAction, ImageKind,
     KeyStatus, MediaDisplay, MediaKind, MediaPayload, MediaStatus, MediaVm, ReactionVm, RecoveryKey, RoomId,
@@ -36,10 +36,12 @@ use crate::room_dialog::RoomDialog;
 use crate::profile::{ProfileEvent, ProfileView};
 use crate::theme_gpui::Palette;
 
+mod desktop;
 mod members;
 mod rooms;
 mod security;
 
+use desktop::matches_filter;
 use members::MembersPanel;
 use security::SecurityPanel;
 
@@ -186,6 +188,10 @@ pub enum MainEvent {
     OpenDirect(UserId),
     /// Commande de la fenêtre « Profil » ; la réponse revient par [`MainView::finish_profile`].
     Profile(ProfileCommand),
+    /// Enregistrer le réglage des notifications de bureau.
+    SetNotifications(bool),
+    /// Activer ou non le lancement au démarrage ; l'état obtenu revient par [`MainView::set_desktop_settings`].
+    SetAutostart(bool),
 }
 
 /// Message affiché quand le sélecteur de fichiers du système ne répond pas.
@@ -422,6 +428,13 @@ pub struct MainView {
     members: MembersPanel,
     /// Fenêtre « Profil » ouverte.
     profile: Option<Entity<ProfileView>>,
+    /// Filtre de la liste des salons (Ctrl+K).
+    room_filter: Entity<InputState>,
+    /// Réglages de bureau (notifications, lancement au démarrage) et leur fenêtre.
+    desktop_settings: DesktopSettings,
+    desktop_open: bool,
+    desktop_error: Option<String>,
+    _shortcuts: Subscription,
 }
 
 impl EventEmitter<MainEvent> for MainView {}
@@ -441,6 +454,13 @@ impl MainView {
         cx.subscribe_in(&dialog_input, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_dialog(cx);
+            }
+        })
+        .detach();
+        let room_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Chercher un salon"));
+        cx.subscribe(&room_filter, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
             }
         })
         .detach();
@@ -509,6 +529,11 @@ impl MainView {
             security: SecurityPanel::new(window, cx),
             members: MembersPanel::new(window, cx),
             profile: None,
+            room_filter,
+            desktop_settings: DesktopSettings::default(),
+            desktop_open: false,
+            desktop_error: None,
+            _shortcuts: Self::listen_to_shortcuts(window, cx),
         }
     }
 
@@ -2927,7 +2952,7 @@ impl Render for MainView {
                     .on_click(cx.listener(|this, _, _, cx| this.open_recovery(cx)))
             }));
 
-        let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(self.security_button(cx)).child(
+        let footer = div().p_2().flex().flex_col().gap_1().border_t_1().border_color(p.border).child(self.security_button(cx)).child(self.desktop_button(cx)).child(
             Button::new("profile-open").label("Profil").on_click(cx.listener(|this, _, window, cx| this.open_profile(window, cx))),
         )
         .child(
@@ -2964,6 +2989,9 @@ impl Render for MainView {
                     .aria_label(SharedString::from(text))
             }))
             .children(self.space_heading(cx))
+            .children(matches!(&self.rooms, RoomsState::Ready(rooms) if !rooms.is_empty()).then(|| {
+                div().px_2().pt_2().child(Input::new(&self.room_filter).id("room-filter").small().bg(p.field))
+            }))
             .child(div().id("rooms-scroll").flex_1().overflow_y_scroll().child(self.sidebar_body(cx)))
             .child(footer)
             .test_support()
@@ -2997,5 +3025,6 @@ impl Render for MainView {
             .children(self.security_window(cx))
             .children(self.verification_window(cx))
             .children(self.profile.clone())
+            .children(self.desktop_window(cx))
     }
 }

@@ -366,7 +366,24 @@ impl MainView {
     pub(super) fn room_sections(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::of(cx);
         let rooms = self.known_rooms();
-        let sections = sections(rooms, self.selected_space.as_ref());
+        let filter = self.room_filter_text(cx);
+        let mut sections = sections(rooms, self.selected_space.as_ref());
+        if !filter.is_empty() {
+            sections.retain_mut(|section| {
+                section.rooms.retain(|&index| super::matches_filter(&rooms[index], &filter));
+                !section.rooms.is_empty()
+            });
+            if sections.is_empty() {
+                return div()
+                    .id("rooms-no-match")
+                    .p_3()
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child("Aucun salon ne correspond.")
+                    .test_support()
+                    .into_any_element();
+            }
+        }
         if sections.is_empty() {
             let text = if self.selected_space.is_some() { "Aucun salon dans cet espace." } else { "Aucun salon pour l'instant." };
             return div().p_3().text_sm().text_color(p.text_secondary).child(text).into_any_element();

@@ -1,6 +1,7 @@
 //! Vues GPUI de WaifuChat. Aucune logique réseau : une vue reçoit son état, elle ne va pas le chercher.
 
 pub mod demo;
+pub mod frame;
 pub mod grouping;
 pub mod login;
 pub mod main_view;
@@ -9,10 +10,12 @@ pub mod modal;
 pub mod settings;
 pub mod room_dialog;
 pub mod profile;
+pub mod shortcuts;
 pub mod theme;
 pub mod theme_gpui;
 pub mod timeline_proto;
 
+pub use frame::WindowFrame;
 pub use login::{initial_homeserver, LoginEvent, LoginView, DEFAULT_HOMESERVER};
 pub use main_view::{
     classify_pick, Handoff, KeyHandoff, MainEvent, MainView, PickResult, RoomsState, EVENT_ROW_HEIGHT,

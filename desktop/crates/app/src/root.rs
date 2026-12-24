@@ -1,14 +1,14 @@
 //! Racine de l'application : choisit l'écran (reprise, connexion, session ouverte) et câble
 //! les actions utilisateur vers le [`Bridge`].
 
-use domain::{ConnectionState, Session, Settings, TimelineUpdate, VerificationUpdate};
+use domain::{ConnectionState, DesktopSettings, Session, Settings, TimelineUpdate, VerificationUpdate};
 use gpui_kit::*;
 use matrix::{Client, SyncUpdate, TimelineCommand};
 use ui::settings::AppSettings;
 use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette};
 
 use crate::bridge::{Bridge, MembersHandle, SessionResult, SyncHandle, TimelineHandle, VerificationHandle};
-use crate::settings;
+use crate::{autostart, settings};
 
 enum Screen {
     /// Reprise de session en cours.
@@ -74,6 +74,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         let main = cx.new(|cx| MainView::new(session.user_id.to_string(), window, cx));
+        self.connect_desktop(&main, window, cx);
 
         cx.subscribe_in(&main, window, |this, main, event: &MainEvent, window, cx| match event {
             MainEvent::SignOut => this.sign_out(window, cx),
@@ -261,6 +262,24 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MainEvent::SetNotifications(enabled) => {
+                let enabled = *enabled;
+                // Même réglage que les autres : l'observateur de `AppSettings` l'écrit, une erreur d'écriture s'affiche comme les leurs.
+                let mut settings = ui::settings::current(cx);
+                settings.notifications = enabled;
+                ui::settings::apply(settings, cx);
+                this.refresh_desktop_settings(main, None, cx);
+            }
+            MainEvent::SetAutostart(enabled) => {
+                let enabled = *enabled;
+                let (this, main) = (cx.weak_entity(), main.clone());
+                let change = cx.background_executor().spawn(async move { autostart::set_enabled(enabled) });
+                cx.spawn(async move |_, cx| {
+                    let error = change.await.err();
+                    this.update(cx, |this, cx| this.refresh_desktop_settings(&main, error, cx)).ok();
+                })
+                .detach();
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
@@ -297,7 +316,7 @@ impl AppRoot {
         let weak_main = main.downgrade();
         cx.spawn_in(window, async move |_, cx| {
             while let Some(update) = updates.recv().await {
-                let alive = weak_main.update(cx, |main, cx| match update {
+                let alive = weak_main.update_in(cx, |main, window, cx| match update {
                     SyncUpdate::Snapshot { rooms, keys, from_server: false } => {
                         main.apply_local_snapshot(rooms, keys, cx);
                     }
@@ -308,6 +327,7 @@ impl AppRoot {
                         main.set_connection(ConnectionState::Offline(message), cx);
                     }
                     SyncUpdate::Presence { user_id, state } => main.apply_presence(&user_id, state, cx),
+                    SyncUpdate::Message(message) => main.notify_message(&message, window.is_window_active(), cx),
                 });
                 if alive.is_err() {
                     break;
@@ -318,6 +338,32 @@ impl AppRoot {
 
         self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications, members: None };
         cx.notify();
+    }
+
+    /// Réglages de bureau et clic sur une notification : fenêtre au premier plan, salon ouvert.
+    fn connect_desktop(&self, main: &Entity<MainView>, window: &Window, cx: &mut Context<Self>) {
+        self.refresh_desktop_settings(main, None, cx);
+        let (handle, main) = (window.window_handle(), main.downgrade());
+        cx.on_system_notification_response(move |response, cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    main.update(cx, |main, cx| main.open_notified_room(&response.tag, cx)).ok();
+                })
+                .ok();
+        });
+    }
+
+    /// Relit les réglages (fichier, système) et les montre, avec l'erreur éventuelle du dernier changement.
+    fn refresh_desktop_settings(&self, main: &Entity<MainView>, error: Option<String>, cx: &mut Context<Self>) {
+        let notifications = ui::settings::current(cx).notifications;
+        let main = main.downgrade();
+        let autostart = cx.background_executor().spawn(async { autostart::is_enabled() });
+        cx.spawn(async move |_, cx| {
+            let settings = DesktopSettings { notifications, autostart: autostart.await };
+            main.update(cx, |main, cx| main.set_desktop_settings(settings, error, cx)).ok();
+        })
+        .detach();
     }
 
     /// Ouvre la timeline de `room` ; l'ancienne tâche est abandonnée (sa dernière réponse, si elle
