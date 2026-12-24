@@ -1,13 +1,13 @@
 //! Racine de l'application : choisit l'écran (reprise, connexion, session ouverte) et câble
 //! les actions utilisateur vers le [`Bridge`].
 
-use domain::{ConnectionState, Session, Settings, TimelineUpdate};
+use domain::{ConnectionState, Session, Settings, TimelineUpdate, VerificationUpdate};
 use gpui_kit::*;
 use matrix::{Client, SyncUpdate, TimelineCommand};
 use ui::settings::AppSettings;
 use ui::{LoginEvent, LoginView, MainEvent, MainView, Palette};
 
-use crate::bridge::{Bridge, SessionResult, SyncHandle, TimelineHandle};
+use crate::bridge::{Bridge, SessionResult, SyncHandle, TimelineHandle, VerificationHandle};
 use crate::settings;
 
 enum Screen {
@@ -20,6 +20,7 @@ enum Screen {
         _sync: SyncHandle,
         /// Timeline du salon sélectionné (une seule à la fois).
         timeline: Option<TimelineHandle>,
+        verifications: VerificationHandle,
     },
 }
 
@@ -193,6 +194,30 @@ impl AppRoot {
                 })
                 .detach();
             }
+            MainEvent::Verification(command) => {
+                let sent = match &this.screen {
+                    Screen::SignedIn { verifications, .. } => verifications.command(command.clone()),
+                    _ => false,
+                };
+                if !sent {
+                    let update = VerificationUpdate::Failed("La vérification n'est pas disponible : relance l'application.".to_owned());
+                    main.update(cx, |main, cx| main.apply_verification(update, cx));
+                }
+            }
+            MainEvent::KeyFile(handoff) => {
+                let (Screen::SignedIn { client, .. }, Some(request)) = (&this.screen, handoff.take()) else {
+                    return;
+                };
+                let receiver = this.bridge.key_file(client.clone(), request);
+                let main = main.downgrade();
+                cx.spawn_in(window, async move |_, cx| {
+                    let outcome =
+                        receiver.await.unwrap_or_else(|_| Err("tâche interrompue".to_owned()));
+                    main.update_in(cx, |main, window, cx| main.finish_key_file(outcome, window, cx))
+                        .ok();
+                })
+                .detach();
+            }
             MainEvent::SubmitRecoveryKey(handoff) => {
                 let Screen::SignedIn { client, .. } = &this.screen else {
                     return;
@@ -209,6 +234,18 @@ impl AppRoot {
                         .ok();
                 })
                 .detach();
+            }
+        })
+        .detach();
+
+        // Avant la synchronisation : une demande de vérification reçue dès la première réponse n'est pas manquée.
+        let (mut steps, verifications) = self.bridge.start_verifications(client.clone());
+        let weak_main = main.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Some(update) = steps.recv().await {
+                if weak_main.update(cx, |main, cx| main.apply_verification(update, cx)).is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -236,7 +273,7 @@ impl AppRoot {
         })
         .detach();
 
-        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None };
+        self.screen = Screen::SignedIn { client, main, _sync: sync, timeline: None, verifications };
         cx.notify();
     }
 

@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use domain::{LoginRequest, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate};
+use domain::{
+    KeyFileReport, KeyFileRequest, LoginRequest, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate, VerificationCommand,
+    VerificationUpdate,
+};
 use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
@@ -50,6 +53,25 @@ impl TimelineHandle {
 }
 
 impl Drop for TimelineHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Tâche de vérification de la session : la lâcher (déconnexion) l'interrompt.
+pub struct VerificationHandle {
+    task: JoinHandle<()>,
+    commands: mpsc::UnboundedSender<VerificationCommand>,
+}
+
+impl VerificationHandle {
+    /// Transmet une commande ; `false` si la tâche n'écoute plus.
+    pub fn command(&self, command: VerificationCommand) -> bool {
+        self.commands.send(command).is_ok()
+    }
+}
+
+impl Drop for VerificationHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -193,6 +215,21 @@ impl Bridge {
     /// Exécute une opération sur les salons (création, départ, invitation…).
     pub fn room_command(&self, client: Client, command: RoomCommand) -> oneshot::Receiver<Result<RoomOutcome, String>> {
         self.run(async move { matrix::run_room_command(&client, command).await })
+    }
+
+    /// Exporte ou importe les clés de salon ; la phrase secrète est consommée et jamais journalisée.
+    pub fn key_file(&self, client: Client, request: KeyFileRequest) -> oneshot::Receiver<Result<KeyFileReport, String>> {
+        self.run(async move { matrix::run_key_file(&client, request).await })
+    }
+
+    /// Écoute et mène les vérifications d'appareil ; leurs étapes arrivent sur le receveur.
+    pub fn start_verifications(&self, client: Client) -> (mpsc::UnboundedReceiver<VerificationUpdate>, VerificationHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(matrix::run_verifications(client, command_rx, move |update| {
+            let _ = tx.send(update);
+        }));
+        (rx, VerificationHandle { task, commands })
     }
 
     /// Ouvre la timeline d'un salon sur Tokio ; les mises à jour arrivent sur le receveur.

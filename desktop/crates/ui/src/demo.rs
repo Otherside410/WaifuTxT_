@@ -2,7 +2,7 @@
 
 use domain::{
     EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
-    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm,
+    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm, SasEmoji, VerificationPeer, VerificationStage, VerificationVm,
 };
 
 /// Taille d'une page de la timeline de démonstration.
@@ -45,6 +45,19 @@ pub fn demo_organized_rooms() -> Vec<RoomVm> {
         room.invite = Some(InviteVm { inviter: Some("Bob Demo".to_owned()) });
     }
     rooms
+}
+
+/// Vérification factice, à l'étape de la comparaison.
+pub fn demo_verification() -> VerificationVm {
+    let emojis = [("🐧", "Penguin"), ("🎸", "Guitar"), ("🍄", "Mushroom"), ("🚀", "Rocket"), ("🔑", "Key"), ("🌙", "Moon"), ("☎️", "Telephone")];
+    VerificationVm {
+        flow: "demo".to_owned(),
+        peer: VerificationPeer { user_id: DEMO_ME.to_owned(), device: Some("Element (DEMODEMO)".to_owned()), own: true },
+        stage: VerificationStage::Compare {
+            emojis: emojis.map(|(symbol, name)| SasEmoji::new(symbol, name)).into(),
+            decimals: (1234, 5678, 9012),
+        },
+    }
 }
 
 /// `mxc://` de la photo de démonstration d'Alice ; ses octets sont fournis par [`demo_avatar_payload`], jamais téléchargés.

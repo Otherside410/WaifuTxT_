@@ -14,7 +14,7 @@ pub mod timeline_proto;
 
 pub use login::{initial_homeserver, LoginEvent, LoginView, DEFAULT_HOMESERVER};
 pub use main_view::{
-    classify_pick, KeyHandoff, MainEvent, MainView, PickResult, RoomsState, EVENT_ROW_HEIGHT,
+    classify_pick, Handoff, KeyHandoff, MainEvent, MainView, PickResult, RoomsState, EVENT_ROW_HEIGHT,
     PICKER_UNAVAILABLE,
 };
 pub use modal::ModalState;
