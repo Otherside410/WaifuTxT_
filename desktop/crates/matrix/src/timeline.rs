@@ -608,7 +608,7 @@ fn to_event_vm(
     })
 }
 
-fn snapshot<'a>(
+pub(crate) fn snapshot<'a>(
     items: impl IntoIterator<Item = &'a std::sync::Arc<TimelineItem>>,
     own_user: Option<&SdkUserId>,
 ) -> (Vec<EventVm>, Vec<ImageRequest>) {

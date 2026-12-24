@@ -1,7 +1,7 @@
 //! Données factices du mode `--demo-ui` : aucune connexion, mêmes types que le flux réel.
 
 use domain::{
-    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, ThreadBadge, ThreadVm, ThreadsUpdate, RoomId,
+    EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, ThreadBadge, ThreadVm, ThreadsUpdate, PinnedContent, PinnedVm, PinsUpdate, RoomId,
     RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, DeviceVm, ImageBytes, InviteVm, MemberCardVm, MemberRole, MembersStatus, MembersUpdate, Presence,
     ProfileCommand, ProfileUpdate, ProfileVm, RoomMemberVm, SasEmoji, UserId, VerificationPeer, VerificationStage, VerificationVm,
 };
@@ -183,6 +183,27 @@ pub fn demo_threads(room: &RoomId) -> ThreadsUpdate {
         latest_ms: demo_event(DEMO_MESSAGES + 3).timestamp_ms,
     });
     ThreadsUpdate::List { room: room.clone(), threads: threads.into_iter().collect(), complete: true }
+}
+
+/// Épingles de démonstration : un message récent, un plus ancien que la première page, un introuvable.
+pub fn demo_pins(room: &RoomId) -> [PinsUpdate; 2] {
+    let pinned: Vec<EventId> =
+        if room.as_str() == ROOM_ID { ["$demo-ev-0190", "$demo-ev-0100", "$demo-disparu"].map(EventId::from).into() } else { Vec::new() };
+    let messages = demo_pinned_messages(&pinned);
+    [PinsUpdate::State { room: room.clone(), pinned, can_pin: true }, PinsUpdate::Messages { room: room.clone(), messages }]
+}
+
+pub fn demo_pinned_messages(pinned: &[EventId]) -> Vec<PinnedVm> {
+    let known = |id: &EventId| (0..DEMO_MESSAGES).map(demo_event).find(|event| event.event_id.as_ref() == Some(id));
+    let line = |id: &EventId| {
+        let event = known(id);
+        PinnedVm {
+            event_id: id.clone(),
+            date_label: event.as_ref().map(|event| event.time_label.clone()).unwrap_or_default(),
+            content: event.map_or(PinnedContent::Missing, |event| PinnedContent::Message(Box::new(event))),
+        }
+    };
+    pinned.iter().map(line).collect()
 }
 
 fn demo_user_id(name: &str) -> &'static str {

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{
-    EventId, KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, ProfileCommand, ProfileUpdate, RecoveryKey, RoomCommand,
-    RoomId, RoomOutcome, Session, ThreadsUpdate, TimelineUpdate, UserId, VerificationCommand, VerificationUpdate,
+    EventId, KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, PinCommand, PinsUpdate, ProfileCommand, ProfileUpdate,
+    RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, ThreadsUpdate, TimelineUpdate, UserId, VerificationCommand, VerificationUpdate,
 };
 use matrix::{Client, MediaCache, SyncUpdate, ThreadsCommand, TimelineCommand};
 use tokio::runtime::Runtime;
@@ -109,6 +109,24 @@ impl ThreadsHandle {
 }
 
 impl Drop for ThreadsHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Suivi des messages épinglés du salon affiché : le lâcher l'interrompt.
+pub struct PinsHandle {
+    task: JoinHandle<()>,
+    commands: mpsc::UnboundedSender<PinCommand>,
+}
+
+impl PinsHandle {
+    pub fn command(&self, command: PinCommand) {
+        let _ = self.commands.send(command);
+    }
+}
+
+impl Drop for PinsHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -293,6 +311,16 @@ impl Bridge {
     pub fn profile(&self, client: Client, command: ProfileCommand) -> oneshot::Receiver<Result<ProfileUpdate, String>> {
         let cache = Arc::clone(&self.media_cache);
         self.run(async move { matrix::run_profile(&client, &cache, command).await })
+    }
+
+    /// Suit les épingles de `room` ; les mises à jour arrivent sur le receveur.
+    pub fn watch_pins(&self, client: Client, room: RoomId) -> (mpsc::UnboundedReceiver<PinsUpdate>, PinsHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let task = self.runtime.spawn(matrix::run_pins(client, room, command_rx, Arc::clone(&self.media_cache), move |update| {
+            let _ = tx.send(update);
+        }));
+        (rx, PinsHandle { task, commands })
     }
 
     /// Ouvre la timeline d'un salon sur Tokio ; les mises à jour arrivent sur le receveur.
