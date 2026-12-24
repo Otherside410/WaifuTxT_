@@ -9,6 +9,7 @@ mod keys;
 mod markup;
 mod media;
 mod members;
+mod profile;
 mod recovery;
 mod room;
 mod session;
@@ -39,6 +40,11 @@ pub use media::{
 };
 pub use members::{
     member_name, member_rows, mention_text, MemberCardVm, MemberRole, MemberRow, MembersStatus, MembersUpdate, RoomMemberVm,
+};
+pub use profile::{
+    check_profile_image, validate_name, validate_profile_text, AccountPassword, AvatarDraft, Crop, DeviceVm, ImageBytes, ProfileCommand,
+    ProfileSection, ProfileUpdate, ProfileVm, MAX_AVATAR_BYTES, MAX_BANNER_BYTES, MAX_BIO_CHARS, MAX_DEVICE_NAME_CHARS,
+    MAX_DISPLAY_NAME_CHARS, MAX_STATUS_CHARS, PRESENCE_CHOICES,
 };
 pub use recovery::{validate_recovery_key, KeyStatus, RecoveryKey};
 pub use room::{

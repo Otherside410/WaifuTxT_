@@ -2,8 +2,8 @@
 
 use domain::{
     EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, MemberVm, ReplyVm, RoomId,
-    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, InviteVm, MemberCardVm, MemberRole, MembersStatus, MembersUpdate, Presence, RoomMemberVm,
-    SasEmoji, UserId, VerificationPeer, VerificationStage, VerificationVm,
+    RoomKind, RoomVm, UNDECRYPTABLE_PLACEHOLDER, DeviceVm, ImageBytes, InviteVm, MemberCardVm, MemberRole, MembersStatus, MembersUpdate, Presence,
+    ProfileCommand, ProfileUpdate, ProfileVm, RoomMemberVm, SasEmoji, UserId, VerificationPeer, VerificationStage, VerificationVm,
 };
 
 /// Taille d'une page de la timeline de démonstration.
@@ -67,6 +67,32 @@ pub const DEMO_AVATAR_MXC: &str = "mxc://demo/alice";
 /// Octets (BMP généré) de la photo d'Alice : carré de dégradé, pour que le rendu rond se mesure aux coins.
 pub fn demo_avatar_payload() -> (String, MediaPayload) {
     (domain::avatar_key(DEMO_AVATAR_MXC), MediaPayload::Ready(std::sync::Arc::new(gradient_bmp(64, 64))))
+}
+
+/// Réponse factice à une commande de profil : la lecture montre un compte inventé, rien n'est modifiable.
+pub fn demo_profile(command: &ProfileCommand) -> Result<ProfileUpdate, String> {
+    let device = |id: &str, name: &str, last_seen: &str, current| DeviceVm {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        last_seen: Some(last_seen.to_owned()),
+        current,
+    };
+    let image = |width, height| Some(ImageBytes(std::sync::Arc::new(gradient_bmp(width, height))));
+    match command {
+        ProfileCommand::Load => Ok(ProfileUpdate::Loaded(ProfileVm {
+            display_name: "Moi (démo)".to_owned(),
+            bio: "Profil de démonstration.".to_owned(),
+            status: "En train de tester".to_owned(),
+            presence: Presence::Online,
+            avatar: image(64, 64),
+            banner: image(96, 24),
+        })),
+        ProfileCommand::LoadDevices => Ok(ProfileUpdate::Devices(vec![
+            device("DEMONATIF", "WaifuChat (natif)", "24/12/2026 à 10:00", true),
+            device("DEMOWEB", "WaifuChat sur Firefox", "23/12/2026 à 21:30 · 192.0.2.10", false),
+        ])),
+        _ => Err("Mode démonstration : aucune connexion.".to_owned()),
+    }
 }
 
 /// Identifiants Matrix des membres de la démo (clés de la présence).

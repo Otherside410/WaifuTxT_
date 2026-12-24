@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use domain::{
-    KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, RecoveryKey, RoomCommand, RoomId, RoomOutcome, Session, TimelineUpdate,
-    UserId, VerificationCommand, VerificationUpdate,
+    KeyFileReport, KeyFileRequest, LoginRequest, MemberCardVm, MembersUpdate, ProfileCommand, ProfileUpdate, RecoveryKey, RoomCommand, RoomId,
+    RoomOutcome, Session, TimelineUpdate, UserId, VerificationCommand, VerificationUpdate,
 };
 use matrix::{Client, MediaCache, SyncUpdate, TimelineCommand};
 use tokio::runtime::Runtime;
@@ -269,6 +269,12 @@ impl Bridge {
     /// Message direct avec `user`, créé s'il n'existe pas.
     pub fn open_direct(&self, client: Client, user: UserId) -> oneshot::Receiver<Result<RoomId, String>> {
         self.run(async move { matrix::open_direct(&client, &user).await })
+    }
+
+    /// Exécute une commande de la fenêtre « Profil » ; un mot de passe éventuel est consommé et jamais journalisé.
+    pub fn profile(&self, client: Client, command: ProfileCommand) -> oneshot::Receiver<Result<ProfileUpdate, String>> {
+        let cache = Arc::clone(&self.media_cache);
+        self.run(async move { matrix::run_profile(&client, &cache, command).await })
     }
 
     /// Ouvre la timeline d'un salon sur Tokio ; les mises à jour arrivent sur le receveur.

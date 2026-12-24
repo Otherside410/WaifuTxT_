@@ -6,15 +6,15 @@ racine de ce dépôt (`src/`), pas un portage : mêmes fonctions visées, pile c
 - Pile : `gpui-kit 0.9.1` (rendu), `matrix-sdk 0.19.1` + `matrix-sdk-ui 0.19.1` (protocole, E2EE), Tokio 1.x (réseau).
 - Version : `0.67.0` — lignée de version de l'application, pas une numérotation séparée. `waifu-desktop --version` et le tag
   Git disent la même chose.
-- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (35 fonctions prouvées OK sur 62 lignes de
-  référence, 13 absentes, 13 différentes, 1 non mesurée).
+- État : **socle**. Voir « Ce qui marche » et `packaging/parity-checklist.md` (37 fonctions prouvées OK sur 62 lignes de
+  référence, 12 absentes, 12 différentes, 1 non mesurée).
 
 ## Construire et lancer
 
 ```bash
 cd desktop
 cargo build --locked                       # debug
-cargo test --locked                        # 415 tests, 18 ignorés (réseau/homeserver)
+cargo test --locked                        # 438 tests, 19 ignorés (réseau/homeserver)
 ./target/debug/waifu-desktop               # connexion Matrix classique
 ./target/debug/waifu-desktop --demo-ui     # démonstration hors ligne : barre latérale + panneau de clés
 ./target/debug/waifu-desktop --demo-timeline   # démonstration hors ligne : salon, messages, actions
@@ -23,6 +23,7 @@ cargo test --locked                        # 415 tests, 18 ignorés (réseau/hom
 ./target/debug/waifu-desktop --demo-markdown   # idem, avec un message mis en forme ouvert en entier
 ./target/debug/waifu-desktop --demo-rooms      # idem, avec le rail des espaces, une invitation et les boutons de gestion
 ./target/debug/waifu-desktop --demo-verification   # idem, avec la comparaison d'émojis ouverte
+./target/debug/waifu-desktop --demo-profile    # démonstration hors ligne : fenêtre « Profil »
 ./target/debug/waifu-desktop --version
 ```
 
@@ -50,6 +51,7 @@ utilisateur.
 - gestion des salons : espaces, création, renommage, départ, invitations, messages directs, tout marquer lu ;
 - vérification d'un appareil ou d'une personne par émojis ; export et import des clés de salon au format d'Element ;
 - panneau des membres (Ctrl+Maj+M) et carte de profil : message privé, mention ;
+- fenêtre « Profil » : photo recadrée, bannière, nom, bio, présence et statut, appareils ;
 - reprise hors ligne sur l'instantané local des salons.
 
 Le détail ligne par ligne, avec le test qui le prouve, est dans `packaging/parity-checklist.md`.

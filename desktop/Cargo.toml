@@ -13,6 +13,8 @@ domain = { path = "crates/domain" }
 ui = { path = "crates/ui" }
 # Analyse Markdown (GFM) en arbre typé ; déjà compilée par gpui-kit, donc aucun paquet de plus dans Cargo.lock.
 markdown = "1.0.0"
+# Recadrage de l'avatar. Déjà compilée pour GPUI, avec ces formats : aucun paquet ajouté.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [profile.dev]
 # 0 et non 1 : moins de code généré et d'octets écrits (target plus petit, donc moins tenté d'être nettoyé).
