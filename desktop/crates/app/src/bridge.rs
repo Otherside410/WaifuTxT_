@@ -143,26 +143,46 @@ pub struct Bridge {
     /// Réglage « garder la session », lu à chaque connexion, au démarrage et à la fermeture.
     persist_session: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveSession>>>,
-    /// Ouvertures de message direct en vol, par compte et par destinataire.
-    direct_flights: Arc<SingleFlight<(Option<String>, UserId), RoomId>>,
+    /// Ouvertures de message direct en vol, par session (compte et appareil) et par destinataire.
+    direct_flights: Arc<SingleFlight<(Option<String>, Option<String>, UserId), RoomId>>,
 }
 
 /// Opérations en vol, une par clé : une demande arrivée pendant qu'une autre tourne attend son résultat au lieu de relancer le travail.
-struct SingleFlight<K, T> {
+struct SingleFlight<K: Hash + Eq, T: Clone> {
     waiting: Mutex<HashMap<K, Vec<Waiter<T>>>>,
 }
 
 type Waiter<T> = oneshot::Sender<Result<T, String>>;
 
-impl<K, T> Default for SingleFlight<K, T> {
+impl<K: Hash + Eq, T: Clone> Default for SingleFlight<K, T> {
     fn default() -> Self {
         Self { waiting: Mutex::default() }
     }
 }
 
+/// Opération en vol. À sa destruction, même si l'opération a paniqué, l'entrée est retirée et les demandes en attente sont libérées :
+/// avec le résultat s'il existe, sinon par la fermeture de leur canal.
+struct Flight<K: Hash + Eq, T: Clone> {
+    flights: Arc<SingleFlight<K, T>>,
+    key: K,
+    outcome: Option<Result<T, String>>,
+}
+
+impl<K: Hash + Eq, T: Clone> Drop for Flight<K, T> {
+    fn drop(&mut self) {
+        let waiters = self.flights.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key).unwrap_or_default();
+        if let Some(outcome) = &self.outcome {
+            for waiter in waiters {
+                // Si l'UI a disparu, le résultat est simplement abandonné.
+                let _ = waiter.send(outcome.clone());
+            }
+        }
+    }
+}
+
 impl<K: Hash + Eq + Clone + Send + 'static, T: Clone + Send + 'static> SingleFlight<K, T> {
     /// Lance `work` sur `runtime` sauf si la clé est déjà en vol ; dans les deux cas, le receveur rend le résultat de l'unique exécution.
-    /// L'entrée disparaît dès la fin (succès ou erreur) ; le verrou n'est jamais tenu pendant `work`.
+    /// L'entrée disparaît dès la fin (succès, erreur ou panique) ; le verrou n'est jamais tenu pendant `work`.
     fn run<F>(self: &Arc<Self>, runtime: &Runtime, key: K, work: F) -> oneshot::Receiver<Result<T, String>>
     where
         F: Future<Output = Result<T, String>> + Send + 'static,
@@ -176,14 +196,10 @@ impl<K: Hash + Eq + Clone + Send + 'static, T: Clone + Send + 'static> SingleFli
             }
             waiting.insert(key.clone(), vec![tx]);
         }
-        let flights = Arc::clone(self);
+        let flight = Flight { flights: Arc::clone(self), key, outcome: None };
         runtime.spawn(async move {
-            let result = work.await;
-            let waiters = flights.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&key).unwrap_or_default();
-            for waiter in waiters {
-                // Si l'UI a disparu, le résultat est simplement abandonné.
-                let _ = waiter.send(result.clone());
-            }
+            let mut flight = flight;
+            flight.outcome = Some(work.await);
         });
         rx
     }
@@ -351,7 +367,7 @@ impl Bridge {
 
     /// Message direct avec `user`, créé s'il n'existe pas.
     pub fn open_direct(&self, client: Client, user: UserId) -> oneshot::Receiver<Result<RoomId, String>> {
-        let key = (client.user_id().map(|id| id.to_string()), user.clone());
+        let key = (client.user_id().map(|id| id.to_string()), client.device_id().map(|id| id.to_string()), user.clone());
         self.direct_flights.run(&self.runtime, key, async move { matrix::open_direct(&client, &user).await })
     }
 
@@ -476,6 +492,22 @@ mod tests {
         assert_eq!(attempt(Ok(4)), Ok(4), "après un succès aussi");
         assert_eq!(runs.load(Ordering::SeqCst), 3);
         assert!(flights.waiting.lock().expect("verrou").is_empty());
+    }
+
+    #[test]
+    fn a_panic_releases_the_waiters_and_the_entry() {
+        let runtime = Runtime::new().expect("runtime");
+        let flights = Arc::new(SingleFlight::<&'static str, u32>::default());
+        let (release, gate) = oneshot::channel::<()>();
+        let first = flights.run(&runtime, "@a:x", async move {
+            assert!(gate.await.is_err(), "panique voulue par le test");
+            Ok(0)
+        });
+        let second = flights.run(&runtime, "@a:x", async { Ok(1) });
+        release.send(()).expect("opération en attente");
+        assert!(runtime.block_on(first).is_err(), "canal fermé, pas d'attente sans fin");
+        assert!(runtime.block_on(second).is_err());
+        assert_eq!(runtime.block_on(flights.run(&runtime, "@a:x", async { Ok(2) })), Ok(Ok(2)), "la demande suivante repart");
     }
 
     #[test]
