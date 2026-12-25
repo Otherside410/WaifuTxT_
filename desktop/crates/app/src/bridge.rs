@@ -2,7 +2,9 @@
 //! Tokio dédié ; le résultat revient par un `oneshot` que l'UI attend via `cx.spawn`.
 //! Le thread UI n'attend jamais un appel Matrix.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -141,6 +143,69 @@ pub struct Bridge {
     /// Réglage « garder la session », lu à chaque connexion, au démarrage et à la fermeture.
     persist_session: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveSession>>>,
+    /// Ouvertures de message direct en vol, par session (compte et appareil) et par destinataire.
+    direct_flights: Arc<SingleFlight<DirectKey, RoomId>>,
+}
+
+/// Compte, appareil et destinataire d'une ouverture de message direct.
+type DirectKey = (Option<String>, Option<String>, UserId);
+
+/// Opérations en vol, une par clé : une demande arrivée pendant qu'une autre tourne attend son résultat au lieu de relancer le travail.
+struct SingleFlight<K: Hash + Eq, T: Clone> {
+    waiting: Mutex<HashMap<K, Vec<Waiter<T>>>>,
+}
+
+type Waiter<T> = oneshot::Sender<Result<T, String>>;
+
+impl<K: Hash + Eq, T: Clone> Default for SingleFlight<K, T> {
+    fn default() -> Self {
+        Self { waiting: Mutex::default() }
+    }
+}
+
+/// Opération en vol. À sa destruction, même si l'opération a paniqué, l'entrée est retirée et les demandes en attente sont libérées :
+/// avec le résultat s'il existe, sinon par la fermeture de leur canal.
+struct Flight<K: Hash + Eq, T: Clone> {
+    flights: Arc<SingleFlight<K, T>>,
+    key: K,
+    outcome: Option<Result<T, String>>,
+}
+
+impl<K: Hash + Eq, T: Clone> Drop for Flight<K, T> {
+    fn drop(&mut self) {
+        let waiters = self.flights.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key).unwrap_or_default();
+        if let Some(outcome) = &self.outcome {
+            for waiter in waiters {
+                // Si l'UI a disparu, le résultat est simplement abandonné.
+                let _ = waiter.send(outcome.clone());
+            }
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone + Send + 'static, T: Clone + Send + 'static> SingleFlight<K, T> {
+    /// Lance `work` sur `runtime` sauf si la clé est déjà en vol ; dans les deux cas, le receveur rend le résultat de l'unique exécution.
+    /// L'entrée disparaît dès la fin (succès, erreur ou panique) ; le verrou n'est jamais tenu pendant `work`.
+    fn run<F>(self: &Arc<Self>, runtime: &Runtime, key: K, work: F) -> oneshot::Receiver<Result<T, String>>
+    where
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(waiters) = waiting.get_mut(&key) {
+                waiters.push(tx);
+                return rx;
+            }
+            waiting.insert(key.clone(), vec![tx]);
+        }
+        let flight = Flight { flights: Arc::clone(self), key, outcome: None };
+        runtime.spawn(async move {
+            let mut flight = flight;
+            flight.outcome = Some(work.await);
+        });
+        rx
+    }
 }
 
 /// Session ouverte, à fermer avec l'application si elle n'est pas gardée.
@@ -161,6 +226,7 @@ impl Bridge {
             media_cache: Arc::new(MediaCache::new()),
             persist_session: Arc::new(AtomicBool::new(persist_session)),
             active: Arc::default(),
+            direct_flights: Arc::default(),
         }
     }
 
@@ -304,7 +370,8 @@ impl Bridge {
 
     /// Message direct avec `user`, créé s'il n'existe pas.
     pub fn open_direct(&self, client: Client, user: UserId) -> oneshot::Receiver<Result<RoomId, String>> {
-        self.run(async move { matrix::open_direct(&client, &user).await })
+        let key = (client.user_id().map(|id| id.to_string()), client.device_id().map(|id| id.to_string()), user.clone());
+        self.direct_flights.run(&self.runtime, key, async move { matrix::open_direct(&client, &user).await })
     }
 
     /// Exécute une commande de la fenêtre « Profil » ; un mot de passe éventuel est consommé et jamais journalisé.
@@ -373,6 +440,7 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     const HOMESERVER_FILE: &str = "session/homeserver";
 
@@ -384,6 +452,80 @@ mod tests {
         std::fs::write(dir.join(HOMESERVER_FILE), "http://127.0.0.1:1").expect("fichier");
         std::fs::write(dir.join("reglages.txt"), "theme=clair").expect("fichier");
         Bridge::new(Arc::new(Runtime::new().expect("runtime")), dir, persist)
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_key_run_the_work_once_and_share_its_result() {
+        let runtime = Runtime::new().expect("runtime");
+        let flights = Arc::new(SingleFlight::<&'static str, u32>::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = oneshot::channel::<()>();
+        let work = |runs: Arc<AtomicUsize>, gate: Option<oneshot::Receiver<()>>| async move {
+            runs.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(7)
+        };
+        let first = flights.run(&runtime, "@a:x", work(Arc::clone(&runs), Some(gate)));
+        let second = flights.run(&runtime, "@a:x", work(Arc::clone(&runs), None));
+        let other = flights.run(&runtime, "@b:x", work(Arc::clone(&runs), None));
+        assert_eq!(runtime.block_on(other), Ok(Ok(7)), "une autre clé ne dépend pas de la première");
+        release.send(()).expect("première opération en attente");
+        assert_eq!(runtime.block_on(first), Ok(Ok(7)));
+        assert_eq!(runtime.block_on(second), Ok(Ok(7)));
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "une exécution pour @a:x, une pour @b:x");
+    }
+
+    #[test]
+    fn the_entry_is_released_after_success_and_after_an_error() {
+        let runtime = Runtime::new().expect("runtime");
+        let flights = Arc::new(SingleFlight::<&'static str, u32>::default());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let attempt = |outcome: Result<u32, String>| {
+            let runs = Arc::clone(&runs);
+            let rx = flights.run(&runtime, "@a:x", async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                outcome
+            });
+            runtime.block_on(rx).expect("réponse")
+        };
+        assert_eq!(attempt(Err("refus".into())), Err("refus".into()));
+        assert_eq!(attempt(Ok(3)), Ok(3), "après une erreur, la demande suivante repart");
+        assert_eq!(attempt(Ok(4)), Ok(4), "après un succès aussi");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        assert!(flights.waiting.lock().expect("verrou").is_empty());
+    }
+
+    #[test]
+    fn a_panic_releases_the_waiters_and_the_entry() {
+        let runtime = Runtime::new().expect("runtime");
+        let flights = Arc::new(SingleFlight::<&'static str, u32>::default());
+        let (release, gate) = oneshot::channel::<()>();
+        let first = flights.run(&runtime, "@a:x", async move {
+            assert!(gate.await.is_err(), "panique voulue par le test");
+            Ok(0)
+        });
+        let second = flights.run(&runtime, "@a:x", async { Ok(1) });
+        release.send(()).expect("opération en attente");
+        assert!(runtime.block_on(first).is_err(), "canal fermé, pas d'attente sans fin");
+        assert!(runtime.block_on(second).is_err());
+        assert_eq!(runtime.block_on(flights.run(&runtime, "@a:x", async { Ok(2) })), Ok(Ok(2)), "la demande suivante repart");
+    }
+
+    #[test]
+    fn concurrent_requests_share_the_same_error() {
+        let runtime = Runtime::new().expect("runtime");
+        let flights = Arc::new(SingleFlight::<&'static str, u32>::default());
+        let (release, gate) = oneshot::channel::<()>();
+        let first = flights.run(&runtime, "@a:x", async move {
+            let _ = gate.await;
+            Err("serveur injoignable".to_owned())
+        });
+        let second = flights.run(&runtime, "@a:x", async { Ok(1) });
+        release.send(()).expect("opération en attente");
+        assert_eq!(runtime.block_on(first), Ok(Err("serveur injoignable".to_owned())));
+        assert_eq!(runtime.block_on(second), Ok(Err("serveur injoignable".to_owned())));
     }
 
     #[test]
