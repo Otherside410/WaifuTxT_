@@ -23,7 +23,7 @@ use gpui_kit::component::input::{
     Enter, Escape, IndentInline, Input, InputEditsEvent, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -127,6 +127,8 @@ struct RowHead<'a> {
 struct RowClip {
     text_system: std::rc::Rc<WindowTextSystem>,
     font: Font,
+    /// Police des portions de code.
+    mono: SharedString,
     available: Option<Pixels>,
 }
 
@@ -138,9 +140,32 @@ impl RowClip {
         self.text_system.layout_line(&text, px(size), &[run], None).width
     }
 
-    /// `text` dépasse-t-il la place du corps, dont on retranche `reserved` (vignette, état) ?
-    fn cuts(&self, text: &str, reserved: Pixels) -> bool {
-        self.available.is_some_and(|available| self.width(text, BODY_TEXT_SIZE) > available - reserved)
+    /// Largeur d'un résumé mis en forme, avec les polices de [`markup::inline`] : gras, italique et code n'ont pas la chasse du texte courant.
+    fn spans_width(&self, spans: &[domain::Span]) -> Pixels {
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        let runs: Vec<TextRun> = spans
+            .iter()
+            .filter(|span| !span.text.is_empty())
+            .map(|span| {
+                let mut font = self.font.clone();
+                if span.style.bold {
+                    font.weight = FontWeight::BOLD;
+                }
+                if span.style.italic {
+                    font.style = FontStyle::Italic;
+                }
+                if span.style.code {
+                    font.family = self.mono.clone();
+                }
+                TextRun { len: span.text.len(), font, color: Hsla::default(), background_color: None, underline: None, strikethrough: None }
+            })
+            .collect();
+        self.text_system.layout_line(&text, px(BODY_TEXT_SIZE), &runs, None).width
+    }
+
+    /// Un corps large de `width` dépasse-t-il sa place, dont on retranche `reserved` (vignette, état) ?
+    fn cuts(&self, width: Pixels, reserved: Pixels) -> bool {
+        self.available.is_some_and(|available| width > available - reserved)
     }
 }
 
@@ -2599,10 +2624,12 @@ impl MainView {
             _ => px(0.0),
         };
         let media_width = if event.media.is_some() { px(MEDIA_SIDE_SPACE) } else { px(0.0) };
+        let body_width = if summary.is_empty() { clip.width(&body_text, BODY_TEXT_SIZE) } else { clip.spans_width(&summary) };
         let cut = (text_only && (needs_full_view(&event.blocks) || preview_is_cut(&event.blocks)))
             || event.body.trim().contains('\n')
-            || clip.cuts(&body_text, media_width + status_width);
-        let full_button = (cut && !deleted && !failed && !undecryptable).then(|| {
+            || clip.cuts(body_width, media_width + status_width);
+        // Un envoi échoué ou un média indisponible garde son texte : il doit rester lisible en entier.
+        let full_button = (cut && !deleted && !undecryptable).then(|| {
             div()
                 .id(SharedString::from(format!("full-{index}")))
                 .flex_none()
@@ -2925,6 +2952,7 @@ impl MainView {
                         // Largeur mesurée à la trame précédente ; zéro tant que la liste n'a jamais été posée.
                         let list_width = this.list_frame.bounds().size.width;
                         let font = window.text_style().font();
+                        let mono = cx.theme().mono_font_family.clone();
                         let end = range.end.min(this.timeline.events().len());
                         let start = range.start.min(end);
                         let marker = last_read_marker(this.timeline.events());
@@ -2960,7 +2988,7 @@ impl MainView {
                                 let picker = event.event_id.clone().and_then(|id| this.picker_for(&PickerTarget::Reaction(id)));
                                 let reply = event.reply.as_ref().map(|reply| this.quote_label(&reply.event_id, Some(reply)));
                                 let members = this.timeline.members();
-                                let clip = RowClip { text_system: window.text_system().clone(), font: font.clone(), available: (list_width > px(0.0)).then(|| list_width - px(ROW_SIDE_SPACE)) };
+                                let clip = RowClip { text_system: window.text_system().clone(), font: font.clone(), mono: mono.clone(), available: (list_width > px(0.0)).then(|| list_width - px(ROW_SIDE_SPACE)) };
                                 let head = RowHead { starts_group: starts, avatar, presence, reactions, picker, reply, members, thread, pin: this.pin_command(event), clip };
                                 Self::event_row(index, event, read, media, selected, head, cx)
                             })

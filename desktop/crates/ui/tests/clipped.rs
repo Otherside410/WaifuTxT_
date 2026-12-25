@@ -4,7 +4,7 @@
 mod common;
 
 use common::open_main_wide;
-use domain::{EventId, EventState, EventVm, MediaKind, MediaStatus, MediaVm, RoomId, TimelineUpdate};
+use domain::{EventId, EventState, EventVm, MediaKind, MediaPayload, MediaStatus, MediaVm, RoomId, TimelineUpdate};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle};
@@ -113,6 +113,20 @@ fn a_long_caption_can_be_read_in_full_and_a_short_one_gets_no_button(cx: &mut Te
     click(cx, handle, "full-1");
     let reader = label(cx, handle, "message-reader-text").unwrap_or_default();
     assert!(reader.starts_with(&long()) && reader.contains("photo.png"), "légende entière et résumé du média");
+}
+
+#[gpui_kit::test]
+fn a_failed_message_and_the_caption_of_an_unavailable_media_can_be_read_in_full(cx: &mut TestAppContext) {
+    let failed = EventVm { state: EventState::EchecEnvoi, event_id: None, is_own: true, ..msg("a", 1, &long(), None) };
+    let (handle, view) = open_room_wide(cx, vec![failed, msg("b", 2, &long(), Some(photo()))], 1200.0);
+    let update = TimelineUpdate::Media { room: RoomId::from(ui::demo::ROOM_ID), key: photo().key, payload: MediaPayload::Failed("404".into()) };
+    cx.update_window(handle.into(), |_, _, cx| view.update(cx, |view: &mut MainView, cx| view.apply_timeline(update, cx))).expect("fenêtre");
+    let body = label(cx, handle, "body-1").unwrap_or_default();
+    assert!(body.contains(domain::MEDIA_UNAVAILABLE), "{body}");
+    assert!(label(cx, handle, "full-0").is_some(), "envoi échoué : bouton");
+    assert!(label(cx, handle, "full-1").is_some(), "média indisponible : bouton");
+    click(cx, handle, "full-1");
+    assert!(label(cx, handle, "message-reader-text").is_some_and(|text| text.starts_with(&long())), "légende entière");
 }
 
 #[gpui_kit::test]
