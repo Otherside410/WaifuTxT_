@@ -394,6 +394,15 @@ pub fn needs_full_view(blocks: &[Block]) -> bool {
 
 /// Résumé d'un message sur une ligne, pour la timeline : styles et liens conservés, blocs mis bout à bout, longueur bornée.
 pub fn preview(blocks: &[Block]) -> Vec<Span> {
+    bounded_preview(blocks).0
+}
+
+/// Le résumé est-il tronqué à [`PREVIEW_MAX_CHARS`] (donc suivi de « … ») ? Alors la ligne ne dit pas tout, quelle que soit sa largeur.
+pub fn preview_is_cut(blocks: &[Block]) -> bool {
+    bounded_preview(blocks).1
+}
+
+fn bounded_preview(blocks: &[Block]) -> (Vec<Span>, bool) {
     let mut spans = Vec::new();
     push_preview(blocks, &mut spans);
     let mut left = PREVIEW_MAX_CHARS;
@@ -404,7 +413,7 @@ pub fn preview(blocks: &[Block]) -> Vec<Span> {
             Some((cut, _)) => {
                 push_text(&mut line, &text[..cut], span.style, span.link.as_deref());
                 push_text(&mut line, "…", Style::default(), None);
-                break;
+                return (line, true);
             }
             None => {
                 left -= text.chars().count();
@@ -412,7 +421,7 @@ pub fn preview(blocks: &[Block]) -> Vec<Span> {
             }
         }
     }
-    line
+    (line, false)
 }
 
 fn push_preview(blocks: &[Block], out: &mut Vec<Span>) {
@@ -613,5 +622,13 @@ mod tests {
         let long = line(&markdown_blocks(&"é ".repeat(1_000)));
         assert_eq!(long.chars().count(), PREVIEW_MAX_CHARS + 1);
         assert!(!needs_full_view(&markdown_blocks("**court**")) && needs_full_view(&markdown_blocks("# T")));
+    }
+
+    #[test]
+    fn a_preview_cut_at_the_limit_is_reported_but_one_that_just_fits_is_not() {
+        let exact = "a".repeat(PREVIEW_MAX_CHARS);
+        assert!(!preview_is_cut(&markdown_blocks(&format!("**{exact}**"))));
+        assert!(preview_is_cut(&markdown_blocks(&format!("**{exact}b**"))));
+        assert!(!preview_is_cut(&[]));
     }
 }

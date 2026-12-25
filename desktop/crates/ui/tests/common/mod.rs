@@ -11,9 +11,14 @@ use ui::{LoginView, MainView};
 /// Ouvre `MainView` dans une fenêtre headless 1200×800 : en démonstration (`demo`) ou en mode réel
 /// (sans client : rien n'est émis vers un réseau, les événements `MainEvent` n'ont pas d'abonné).
 pub fn open_main(cx: &mut TestAppContext, demo: bool) -> (WindowHandle<Root>, Entity<MainView>) {
+    open_main_wide(cx, demo, 1200.0)
+}
+
+/// Comme [`open_main`], dans une fenêtre de `width` px de large.
+pub fn open_main_wide(cx: &mut TestAppContext, demo: bool, width: f32) -> (WindowHandle<Root>, Entity<MainView>) {
     cx.update(gpui_kit::init);
     cx.update(|cx| {
-        let bounds = Bounds { origin: Point::default(), size: size(px(1200.), px(800.)) };
+        let bounds = Bounds { origin: Point::default(), size: size(px(width), px(800.)) };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()

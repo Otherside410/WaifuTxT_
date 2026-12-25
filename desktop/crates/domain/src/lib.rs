@@ -38,7 +38,7 @@ pub use keys::{
     validate_key_file, KeyFileAction, KeyFileReport, KeyFileRequest, Passphrase, KEY_FILE_NAME, MIN_PASSPHRASE_CHARS,
 };
 pub use markup::{
-    formatted_message, is_mention_link, list_marker, markdown_blocks, mention_spans, message_blocks, needs_full_view, preview, trim_blocks, Block, Span, Style, MAX_NESTING,
+    formatted_message, is_mention_link, list_marker, markdown_blocks, mention_spans, message_blocks, needs_full_view, preview, preview_is_cut, trim_blocks, Block, Span, Style, MAX_NESTING,
 };
 pub use media::{
     avatar_key,
