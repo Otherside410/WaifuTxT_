@@ -71,11 +71,17 @@ const SWITCH: [(bool, &str); 2] = [(true, "oui"), (false, "non")];
 /// Longueur maximale, en octets, d'un émoji écrit : la plus longue séquence composée (famille, drapeau régional) reste en dessous.
 const MAX_EMOJI_BYTES: usize = 64;
 
+/// `emoji` peut-il être écrit dans la liste ? Une réaction reçue est un texte libre choisi par un autre utilisateur : une virgule ou un
+/// retour à la ligne y ajouterait une entrée, voire un autre réglage.
+fn is_storable_emoji(emoji: &str) -> bool {
+    !emoji.trim().is_empty() && emoji.len() <= MAX_EMOJI_BYTES && !emoji.contains(|c: char| c == ',' || c.is_control())
+}
+
 /// Récents lus depuis `text` (séparés par des virgules) : les valeurs vides, trop longues ou en double sont ignorées, le reste est
 /// tronqué à [`MAX_RECENT_EMOJIS`].
 fn read_recent_emojis(text: &str) -> Vec<String> {
     let mut recent: Vec<String> = Vec::new();
-    for emoji in text.split(',').map(str::trim).filter(|emoji| !emoji.is_empty() && emoji.len() <= MAX_EMOJI_BYTES) {
+    for emoji in text.split(',').map(str::trim).filter(|emoji| is_storable_emoji(emoji)) {
         if recent.len() == MAX_RECENT_EMOJIS {
             break;
         }
@@ -99,6 +105,7 @@ fn read<T: Copy>(names: &[(T, &'static str)], text: &str, slot: &mut T) {
 
 impl Settings {
     pub fn to_text(&self) -> String {
+        let recent: Vec<&str> = self.recent_emojis.iter().map(String::as_str).filter(|emoji| is_storable_emoji(emoji)).collect();
         format!(
             "theme={}\naccent={}\nwaifu={}\nwaifu_choisie={}\nfrappe={}\ngarder_session={}\nnotifications={}\nemojis_recents={}\n",
             name(&THEMES, self.theme),
@@ -108,7 +115,7 @@ impl Settings {
             name(&TYPING_STYLES, self.typing_style),
             name(&SWITCH, self.persist_session),
             name(&SWITCH, self.notifications),
-            self.recent_emojis.join(","),
+            recent.join(","),
         )
     }
 
@@ -181,6 +188,15 @@ mod tests {
         assert_eq!((read.theme, read.waifu_enabled), (ThemeMode::Light, true));
         let capped = Settings::from_text(&format!("emojis_recents={many}\n")).recent_emojis;
         assert_eq!((capped.len(), capped[0].as_str()), (MAX_RECENT_EMOJIS, "e0"));
+    }
+
+    #[test]
+    fn a_reaction_received_from_someone_else_cannot_write_another_setting() {
+        let hostile = ["👍\ngarder_session=non", "a\r\ntheme=clair", "a,b", " "].map(str::to_owned);
+        let settings = Settings { recent_emojis: hostile.into_iter().chain(["🔥".to_owned()]).collect(), ..Settings::default() };
+        let text = settings.to_text();
+        assert_eq!(text.lines().count(), Settings::default().to_text().lines().count(), "aucune ligne ajoutée");
+        assert_eq!(Settings::from_text(&text), Settings { recent_emojis: vec!["🔥".to_owned()], ..Settings::default() });
     }
 
     #[test]
