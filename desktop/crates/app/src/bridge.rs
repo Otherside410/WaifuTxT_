@@ -144,8 +144,11 @@ pub struct Bridge {
     persist_session: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveSession>>>,
     /// Ouvertures de message direct en vol, par session (compte et appareil) et par destinataire.
-    direct_flights: Arc<SingleFlight<(Option<String>, Option<String>, UserId), RoomId>>,
+    direct_flights: Arc<SingleFlight<DirectKey, RoomId>>,
 }
+
+/// Compte, appareil et destinataire d'une ouverture de message direct.
+type DirectKey = (Option<String>, Option<String>, UserId);
 
 /// Opérations en vol, une par clé : une demande arrivée pendant qu'une autre tourne attend son résultat au lieu de relancer le travail.
 struct SingleFlight<K: Hash + Eq, T: Clone> {
